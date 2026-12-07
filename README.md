@@ -26,16 +26,51 @@
 - [参与开发（CONTRIBUTING）](CONTRIBUTING.md)
 - [配置示例](config.example.toml)
 
-## 快速开始（当前为阶段 0 骨架）
+## 快速开始
 
 ```bash
 uv sync
 cp config.example.toml ~/.config/comment-section-cuecraft/config.toml
-# 按需修改 data_dir、keywords 与 llm 配置
+# 按需修改仓库外的 data_dir / skills_dir、分组 keywords 与 [llm] 配置
+
+# 1. 初始化数据目录与数据库，查看当前分组配置
 uv run cuecraft init
 uv run cuecraft profiles
-uv run cuecraft status
+
+# 2. 用采集专用小号扫码登录小红书，并按分组只读抓取最新求助帖（含首图缓存与读图）
+uv run cuecraft login xiaohongshu
+uv run cuecraft fetch --profile kaobian
+# 或无需登录态，直接手工导入单条求助帖链接/文本
+uv run cuecraft import-cue --profile kaobian --title "求助帖标题" --body "正文" --image-text "首图文字"
+
+# 3. 启动本机工作台（仅绑 127.0.0.1）：查看原帖与热评，手工写回复复制后由主号原生端发出
+uv run cuecraft ui
+
+# 4. 攒够一批旁观回复与跳过样本后，生成 SKILL.md 提案，审阅无误后加 --apply 落盘生效
+uv run cuecraft distill --profile kaobian
+uv run cuecraft distill --profile kaobian --apply
+
+# 5. 进入阶段 2：在 config.toml 将该分组改为 mode = "assist"，按现役 Skill 生成草稿供人工校正
+uv run cuecraft draft --profile kaobian
 ```
+
+## 常用命令速查
+
+| 命令 | 说明 |
+|---|---|
+| `cuecraft init` | 初始化仓库外 `data_dir`、`skills_dir`、`skill_history` 与 SQLite 数据库 |
+| `cuecraft profiles` | 列出所有自定义分组的 `slug`、阶段模式、筛选条件与关键词 |
+| `cuecraft status` | 查看线索总量、各分组待处理数、有效回复/跳过样本、已生效 Skill 与当前冷却期 |
+| `cuecraft login xiaohongshu` | 打开独立浏览器窗口供采集小号扫码登录（登录成功后自动清理登录失效类冷却） |
+| `cuecraft fetch --profile <slug\|名称>` | 按分组只读搜索最新帖、缓存配图并运行 OCR（可选 `--keyword`、`--limit`、`--no-images`、`--no-ocr`、`--force`） |
+| `cuecraft import-cue --profile <slug\|名称>` | 手工导入单条链接或文本入队（支持 `--title`、`--body`、`--url`、多条 `--image-text` 与 `--comment`） |
+| `cuecraft read-images` | 对尚未缓存或待识别的配图补跑安全下载与 OCR（支持 `--profile`、`--platform`、`--note-id`、`--limit`） |
+| `cuecraft ui` | 启动本机 Web 工作台（可选 `--port`、`--no-browser`；`observe` 模式强制禁止 AI 草稿） |
+| `cuecraft distill --profile <slug\|名称>` | 提炼 `SKILL.md` 提案（自动切换冷启动 / 修改 Diff 模式；仅传 `--apply` 时才备份旧版并原子落盘） |
+| `cuecraft rollback-skill --profile <slug\|名称>` | 校验现役目录 SHA256 指纹未手改后回滚至上一版 Skill（`--force` 忽略手改校验） |
+| `cuecraft draft --profile <slug\|名称>` | 阶段 2（仅 `mode = "assist"` 且已有生效 Skill）批量或按 `--note-id` 生成回复草稿 |
+| `cuecraft verify-visibility` | 用采集小号只读抽检已交接/已发出评论在原帖下是否公开可见（写入 `visibility_checks`） |
+| `cuecraft clear-cooldown --platform <平台>` | 人工确认恢复后手动清除指定平台的风控或登录冷却保护记录 |
 
 ## 安全与合规边界
 
