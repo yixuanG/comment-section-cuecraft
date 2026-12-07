@@ -304,19 +304,15 @@ def _is_secret_raw_key(key: Any) -> bool:
 
 
 def _strip_xsec_from_url_str(val: str) -> str:
-    if not val.startswith(("http://", "https://")):
-        return val
-    low = val.lower()
-    if "xsec" not in low:
+    if not val.startswith(("http://", "https://")) or "?" not in val:
         return val
     parsed = urlparse(val)
     if not parsed.query:
         return val
-    pairs = [
-        (k, v)
-        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
-        if not _is_secret_raw_key(k)
-    ]
+    raw_pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    pairs = [(k, v) for k, v in raw_pairs if not _is_secret_raw_key(k)]
+    if len(pairs) == len(raw_pairs):
+        return val
     return urlunparse(parsed._replace(query=urlencode(pairs)))
 
 

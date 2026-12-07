@@ -311,9 +311,14 @@ class Page:
         return out
 
     def clear_responses(self, part: str = "") -> list[dict[str, Any]]:
-        """清空并返回已捕获的历史接口响应，同时把此刻仍在途的旧请求标为 pre_cutoff。"""
-        self._drain_pending()
-        cleared = self._pop_finished(part)
+        """循环排空并返回全部已完成响应（含 getResponseBody 期间新事件），再标在途为 pre_cutoff。"""
+        cleared: list[dict[str, Any]] = []
+        while True:
+            self._drain_pending()
+            batch = self._pop_finished(part)
+            if not batch:
+                break
+            cleared.extend(batch)
         for info in self._requests.values():
             if not part or part in info["url"]:
                 info["pre_cutoff"] = True

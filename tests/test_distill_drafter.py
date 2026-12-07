@@ -999,5 +999,41 @@ def test_consecutive_multi_rollback_a_b_c_b_a_and_backup_tamper_rejection(
             assert bundle_sha256(cfg3.skill_dir_for(profile3)) == sha_la
         finally:
             conn3.close()
+
+        # 额外验证：同组 12 路同秒并发 save_proposal 全部成功、零 LockBusy、文件互不碰撞且均可重读
+        import concurrent.futures
+
+        from comment_section_cuecraft.models import SkillBundle, SkillPatchProposal
+
+        def _concurrent_save(idx: int) -> tuple[int, Path]:
+            c = db.connect(cfg.db_path)
+            try:
+                p_item = SkillPatchProposal(
+                    profile_key=profile.slug,
+                    kind="diff",
+                    base_version_id=None,
+                    sample_count=1,
+                    obs_watermark=1,
+                    summary=f"并发提案 {idx}",
+                    bundle=SkillBundle(
+                        skill_md=(
+                            f"---\nname: {profile.slug}\ndescription: 并发提案 {idx}\n---\n"
+                            f"# 并发 {idx}\n"
+                        )
+                    ),
+                    diff="",
+                    model="mock",
+                    prompt_hash=f"h{idx}",
+                )
+                return save_proposal(c, cfg, profile, p_item)
+            finally:
+                c.close()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+            futs = [pool.submit(_concurrent_save, i) for i in range(12)]
+            saved_results = [f.result() for f in futs]
+        assert len({vid for vid, _ in saved_results}) == 12
+        assert len({p for _, p in saved_results}) == 12
+        assert all(p.is_file() for _, p in saved_results)
     finally:
         conn.close()

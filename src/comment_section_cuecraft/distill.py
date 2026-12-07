@@ -655,24 +655,31 @@ def save_proposal(
     validate_skill_frontmatter(proposal.bundle.skill_md, expected_slug=profile.slug)
     rendered = _render_proposal_markdown(proposal).encode("utf-8")
     sha = bundle_sha256(proposal.bundle)
-    with _skill_lock(cfg, profile):
-        proposals_dir = cfg.skill_history_dir / profile.slug / "proposals"
-        proposals_dir.mkdir(parents=True, exist_ok=True)
-        stem = f"{_timestamp_slug()}_{uuid.uuid4().hex[:8]}"
-        proposal_path = _unique_path(proposals_dir, stem, ".md")
+    proposals_dir = cfg.skill_history_dir / profile.slug / "proposals"
+    proposals_dir.mkdir(parents=True, exist_ok=True)
 
-        fd, tmp_raw = tempfile.mkstemp(prefix=".tmp_prop_", suffix=".md", dir=proposals_dir)
-        tmp_path = Path(tmp_raw)
+    # 使用 O_CREAT|O_EXCL + 随机后缀保证同秒高并发保存零冲突且无需互斥阻塞
+    proposal_path: Path | None = None
+    for _ in range(32):
+        candidate = proposals_dir / f"{_timestamp_slug()}_{uuid.uuid4().hex[:12]}.md"
+        try:
+            fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            continue
         try:
             with os.fdopen(fd, "wb") as f:
                 f.write(rendered)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp_path, proposal_path)
         except BaseException:
-            tmp_path.unlink(missing_ok=True)
+            candidate.unlink(missing_ok=True)
             raise
+        proposal_path = candidate
+        break
+    if proposal_path is None:
+        raise CuecraftError("无法为 Skill 提案分配唯一文件名")
 
+    try:
         version_id = db.create_skill_version(
             conn,
             profile_key=profile.slug,
@@ -689,7 +696,10 @@ def save_proposal(
             prompt_hash=proposal.prompt_hash,
             summary=proposal.summary,
         )
-        return version_id, proposal_path
+    except BaseException:
+        proposal_path.unlink(missing_ok=True)
+        raise
+    return version_id, proposal_path
 
 
 def _write_bundle_to_dir(bundle: SkillBundle, dest_dir: Path, *, expected_slug: str) -> None:

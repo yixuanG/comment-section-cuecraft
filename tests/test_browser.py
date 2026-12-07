@@ -239,6 +239,70 @@ def test_page_redirect_reusing_request_id_preserves_pre_cutoff() -> None:
     assert len(got) == 1 and got[0]["pre_cutoff"] is True
 
 
+def test_page_clear_responses_captures_late_461_during_get_response_body() -> None:
+    """回归：clear_responses 在调 getResponseBody 期间若新到 461 风控响应，必须一并排空返回。"""
+    late_events = [
+        json.dumps(
+            {
+                "method": "Network.requestWillBeSent",
+                "params": {
+                    "requestId": "late461",
+                    "request": {
+                        "url": "https://edith.xiaohongshu.com/api/sns/web/v1/search/notes"
+                    },
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "method": "Network.responseReceived",
+                "params": {
+                    "requestId": "late461",
+                    "response": {"status": 461, "headers": {}},
+                },
+            }
+        ),
+        json.dumps({"method": "Network.loadingFinished", "params": {"requestId": "late461"}}),
+    ]
+
+    class _InterleavedWS(_FakeWS):
+        def send(self, text: str) -> None:
+            msg = json.loads(text)
+            if (
+                msg.get("method") == "Network.getResponseBody"
+                and (msg.get("params") or {}).get("requestId") == "first200"
+            ):
+                # 模拟在读取 first200 响应体前，CDP 先推送了一条新完成的 461 响应事件
+                self._queue = late_events + self._queue
+            super().send(text)
+
+    initial_events = [
+        {
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "first200",
+                "request": {"url": "https://edith.xiaohongshu.com/api/sns/web/v1/search/notes"},
+            },
+        },
+        {
+            "method": "Network.responseReceived",
+            "params": {"requestId": "first200", "response": {"status": 200, "headers": {}}},
+        },
+        {"method": "Network.loadingFinished", "params": {"requestId": "first200"}},
+    ]
+    ws = _InterleavedWS(
+        initial_events,
+        bodies={
+            "first200": json.dumps({"code": 0, "data": {"items": []}}),
+            "late461": json.dumps({"code": 300012, "msg": "访问频繁"}),
+        },
+    )
+    page = browser.Page(ws)  # type: ignore[arg-type]
+    cleared = page.clear_responses("/search/notes")
+    statuses = [r["status"] for r in cleared]
+    assert 200 in statuses and 461 in statuses
+
+
 def test_stop_cleans_process_group_after_leader_exits() -> None:
     import os
     import subprocess

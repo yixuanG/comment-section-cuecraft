@@ -925,13 +925,19 @@ def test_visibility_check_expected_comment_id_priority_and_incomplete_truncation
     )
     assert res_wrong_id == "not_found" and cid_wid == ""
 
-    # 6. 任意 xsec* 字段均被递归剥离
+    # 6. 任意 xsec* 字段与百分号编码的 URL 查询键均被递归剥离
     dirty = copy.deepcopy(IMAGE_ENTRY["note"])
     dirty["xsecExtra"] = "SECRET_XSEC_EXTRA"
-    dirty["nested"] = {"xsec_custom_sig": "SECRET_SIG", "url": "https://a.test/x?xsec_foo=BAR&ok=1"}
+    dirty["nested"] = {
+        "xsec_custom_sig": "SECRET_SIG",
+        "url": "https://a.test/x?xsec_foo=BAR&ok=1",
+        "encoded_url": "https://a.test/y?%78sec_token=ENC_SECRET&%58sec_src=ENC_SRC&keep=yes",
+    }
     cue_clean = xp.normalize_cue(dirty)
     raw_dump = json.dumps(cue_clean.raw, ensure_ascii=False)
     assert "SECRET_XSEC_EXTRA" not in raw_dump
     assert "SECRET_SIG" not in raw_dump
     assert "xsec_foo" not in raw_dump
-    assert "ok=1" in raw_dump
+    assert "ENC_SECRET" not in raw_dump
+    assert "ENC_SRC" not in raw_dump
+    assert "ok=1" in raw_dump and "keep=yes" in raw_dump

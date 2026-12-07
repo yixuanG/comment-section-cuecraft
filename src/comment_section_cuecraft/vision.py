@@ -296,7 +296,10 @@ class _PinnedHTTPResponseStream:
             self._conn.sock.settimeout(rem)
         elif hasattr(sock, "raw") and hasattr(sock.raw, "_sock") and sock.raw._sock is not None:
             sock.raw._sock.settimeout(rem)
-        data = self._resp.read(amt)
+        if hasattr(self._resp, "read1"):
+            data = self._resp.read1(amt)
+        else:
+            data = self._resp.read(amt)
         if time.monotonic() > self._deadline:
             raise TimeoutError("图片下载超过总耗时预算")
         return data

@@ -750,3 +750,49 @@ def test_download_image_ignores_proxy_env_skips_redirect_body_preserves_sni_and_
             timeout=0.1,
         )
     assert time.monotonic() - dns_start < 0.45
+
+    # 慢速持续滴流响应体（每 45ms 送一小段）在 160ms 总预算下必须准时触发 TimeoutError
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))
+        ],
+    )
+
+    def _connect_trickle(self: _PinnedHTTPSConnection) -> None:
+        def _serve_trickle(srv_sock: socket.socket) -> None:
+            try:
+                req_raw = b""
+                while b"\r\n\r\n" not in req_raw:
+                    chunk = srv_sock.recv(4096)
+                    if not chunk:
+                        break
+                    req_raw += chunk
+                srv_sock.sendall(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n"
+                )
+                time.sleep(0.045)
+                srv_sock.sendall(PNG_BYTES[:16])
+                for _ in range(20):
+                    time.sleep(0.045)
+                    srv_sock.sendall(b"\x00" * 16)
+            except OSError:
+                pass
+            finally:
+                srv_sock.close()
+
+        _attach_wire_server(self, _serve_trickle)
+
+    monkeypatch.setattr(_PinnedHTTPSConnection, "connect", _connect_trickle)
+    t_trickle = time.monotonic()
+    with pytest.raises(TimeoutError):
+        download_image(
+            "https://sns-webpic-qc.xhscdn.com/trickle.png",
+            tmp_path / "trickle_timeout",
+            0,
+            allowed_hosts=ALLOWED_HOSTS,
+            max_bytes=1024 * 1024,
+            timeout=0.16,
+        )
+    assert time.monotonic() - t_trickle < 0.35
