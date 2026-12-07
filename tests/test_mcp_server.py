@@ -4376,3 +4376,74 @@ def test_r2_b5_lone_surrogate_jsonrpc_id_rejected_and_session_recovers(
     assert lines[0]["id"] is None
     assert lines[0]["error"]["code"] == -32600
     assert lines[1] == {"jsonrpc": "2.0", "id": 2, "result": {}}
+
+
+def test_windows_non_dir_fd_skill_store_save_load_apply_and_symlink_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows 无 dir_fd 回退路径下，提案保存、回读、应用正常，且仍严格拦截 proposals 软链逃逸。"""
+    monkeypatch.setattr(skill_store, "_supports_confined_dir_fd", lambda: False)
+
+    cfg_path = _write_cfg(tmp_path)
+    cfg = _init_db(cfg_path)
+    prof = cfg.resolve_profile("kaobian")
+    conn = db.connect(cfg.db_path)
+    try:
+        vid, ppath = skill_store.save_proposal(
+            conn,
+            cfg,
+            prof,
+            SkillPatchProposal(
+                profile_key="kaobian",
+                kind="cold_start",
+                base_version_id=None,
+                sample_count=1,
+                obs_watermark=0,
+                summary="Windows 回退路径提案",
+                bundle=SkillBundle(
+                    skill_md=_valid_skill_md("kaobian", extra="Windows 兼容校验"),
+                    references={"references/win.md": "# Windows\r\n测试\r\n"},
+                ),
+            ),
+            verify_baseline=True,
+            check_obs_watermark=True,
+        )
+        assert ppath.is_file()
+        row, loaded = skill_store.load_saved_proposal(conn, cfg, prof, vid)
+        assert int(row["version_id"]) == vid
+        assert "Windows 兼容校验" in loaded.skill_md
+        assert "references/win.md" in loaded.references
+
+        applied_dir = distill.apply_saved_proposal(conn, cfg, prof, vid)
+        assert (applied_dir / "SKILL.md").is_file()
+        assert (applied_dir / "references" / "win.md").is_file()
+
+        # 将 proposals 换成指向外部目录的符号链接时，无 dir_fd 路径同样拒绝读写
+        outside = tmp_path / "outside_win_escape"
+        outside.mkdir()
+        proposals_dir = cfg.skill_history_dir / "kaobian" / "proposals"
+        shutil.rmtree(proposals_dir)
+        proposals_dir.symlink_to(outside)
+
+        with pytest.raises(CuecraftError, match="符号链接"):
+            skill_store.save_proposal(
+                conn,
+                cfg,
+                prof,
+                SkillPatchProposal(
+                    profile_key="kaobian",
+                    kind="diff",
+                    base_version_id=vid,
+                    sample_count=1,
+                    obs_watermark=0,
+                    summary="软链逃逸拦截",
+                    bundle=SkillBundle(
+                        skill_md=_valid_skill_md("kaobian", extra="escape"),
+                        references={},
+                    ),
+                ),
+            )
+        assert list(outside.iterdir()) == []
+    finally:
+        conn.close()

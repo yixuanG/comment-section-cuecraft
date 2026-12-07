@@ -34,10 +34,12 @@ _PASTE_HINTS: dict[str, str] = {
     "cursor": "粘贴到 ~/.cursor/mcp.json（或项目根目录 .cursor/mcp.json）。",
     "claude-desktop": (
         "粘贴到 Claude Desktop 配置文件 claude_desktop_config.json"
-        "（macOS: ~/Library/Application Support/Claude/claude_desktop_config.json）。"
+        "（macOS: ~/Library/Application Support/Claude/claude_desktop_config.json；"
+        "Windows: %APPDATA%\\Claude\\claude_desktop_config.json）。"
     ),
     "workbuddy": (
-        "粘贴到 WorkBuddy 的 MCP 配置；如桌面端报 tool catalog unavailable，"
+        "粘贴到 WorkBuddy 的 MCP 配置（macOS: ~/.workbuddy/mcp.json；"
+        "Windows: %USERPROFILE%\\.workbuddy\\mcp.json）；如桌面端报 tool catalog unavailable，"
         '可在该服务配置段补充 "connection_origin": "environment" 后重启客户端。'
     ),
     "opencode": "粘贴到 ~/.config/opencode/opencode.json（或项目根目录 opencode.json）。",

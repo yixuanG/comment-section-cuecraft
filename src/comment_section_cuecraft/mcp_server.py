@@ -1662,7 +1662,7 @@ def _read_regular_utf8_no_symlink(path: Path, *, max_bytes: int) -> str | None:
     except OSError:
         return None
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(path, flags)
     except OSError:
@@ -4270,6 +4270,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if can_dup_fd1:
         proto_fd = os.dup(1)
+        if sys.platform == "win32":
+            with contextlib.suppress(ImportError, OSError, ValueError):
+                import msvcrt
+
+                msvcrt.setmode(proto_fd, os.O_BINARY)
+                msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
         proto = os.fdopen(proto_fd, "wb", buffering=0)
         saved_stdout = sys.stdout
         try:

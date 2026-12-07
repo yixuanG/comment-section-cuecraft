@@ -445,6 +445,46 @@ def _render_proposal_markdown(proposal: SkillPatchProposal) -> str:
     return "\n".join(parts) + "\n"
 
 
+def _supports_confined_dir_fd() -> bool:
+    return hasattr(os, "O_DIRECTORY") and os.open in os.supports_dir_fd
+
+
+def _ensure_confined_dir_path(
+    anchor: Path,
+    rel_parts: Sequence[str],
+    *,
+    create: bool,
+) -> Path:
+    """无 dir_fd 平台（Windows）的受限目录逐级校验：拒绝任意层级符号链接与路径越界。"""
+    if create:
+        anchor.mkdir(parents=True, exist_ok=True)
+    if anchor.is_symlink():
+        raise CuecraftError(f"拒绝通过符号链接目录操作提案存储：{anchor}")
+    resolved_anchor = anchor.resolve()
+    if not resolved_anchor.is_dir():
+        raise CuecraftError("提案根目录不是合法目录")
+
+    cur = resolved_anchor
+    for part in rel_parts:
+        if not part or "/" in part or "\\" in part or part in (".", ".."):
+            raise CuecraftError(f"非法的提案目录段：{part!r}")
+        nxt = cur / part
+        if nxt.is_symlink():
+            raise CuecraftError(f"提案历史子目录 {part!r} 为符号链接，已拒绝访问")
+        if create:
+            try:
+                nxt.mkdir(mode=0o700, exist_ok=True)
+            except OSError as e:
+                raise CuecraftError(f"无法创建提案子目录 {part!r}：{e}") from e
+        if nxt.is_symlink() or not nxt.is_dir():
+            raise CuecraftError(f"提案历史子目录 {part!r} 不存在、为符号链接或非目录，已拒绝访问")
+        resolved_nxt = nxt.resolve()
+        if not resolved_nxt.is_relative_to(resolved_anchor):
+            raise CuecraftError(f"提案历史子目录 {part!r} 越出数据目录边界，已拒绝访问")
+        cur = resolved_nxt
+    return cur
+
+
 def _open_confined_dir(
     anchor: Path,
     rel_parts: Sequence[str],
@@ -466,9 +506,7 @@ def _open_confined_dir(
     except OSError as e:
         raise CuecraftError(f"无法安全打开提案根目录：{e}") from e
 
-    supports_dir_fd = os.open in os.supports_dir_fd
-    if not supports_dir_fd:
-        # 极少数不支持 dir_fd 的平台兜底
+    if not _supports_confined_dir_fd():
         os.close(cur_fd)
         raise CuecraftError("当前运行环境不支持安全目录描述符操作")
 
@@ -548,24 +586,41 @@ def save_proposal(
         )
     sha = bundle_sha256(normalized_bundle)
     proposals_dir = cfg.skill_history_dir / profile.slug / "proposals"
-
-    proposals_fd = _open_confined_dir(
-        cfg.data_dir,
-        ("skill_history", profile.slug, "proposals"),
-        create=True,
-    )
+    use_dir_fd = _supports_confined_dir_fd()
     open_flags = (
         os.O_CREAT
         | os.O_EXCL
         | os.O_WRONLY
+        | getattr(os, "O_BINARY", 0)
         | getattr(os, "O_NOFOLLOW", 0)
     )
+    proposals_fd: int | None = None
+    confined_dir: Path | None = None
+    if use_dir_fd:
+        proposals_fd = _open_confined_dir(
+            cfg.data_dir,
+            ("skill_history", profile.slug, "proposals"),
+            create=True,
+        )
+    else:
+        confined_dir = _ensure_confined_dir_path(
+            cfg.data_dir,
+            ("skill_history", profile.slug, "proposals"),
+            create=True,
+        )
+
     filename: str | None = None
+    written_path: Path | None = None
     try:
         for _ in range(32):
             cand_name = f"{_timestamp_slug()}_{uuid.uuid4().hex[:12]}.md"
             try:
-                fd = os.open(cand_name, open_flags, 0o600, dir_fd=proposals_fd)
+                if proposals_fd is not None:
+                    fd = os.open(cand_name, open_flags, 0o600, dir_fd=proposals_fd)
+                else:
+                    assert confined_dir is not None
+                    cand_full = confined_dir / cand_name
+                    fd = os.open(cand_full, open_flags, 0o600)
             except FileExistsError:
                 continue
             try:
@@ -574,16 +629,24 @@ def save_proposal(
                     f.flush()
                     os.fsync(f.fileno())
             except BaseException:
-                with contextlib.suppress(OSError):
-                    os.unlink(cand_name, dir_fd=proposals_fd)
+                if proposals_fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.unlink(cand_name, dir_fd=proposals_fd)
+                else:
+                    assert confined_dir is not None
+                    with contextlib.suppress(OSError):
+                        (confined_dir / cand_name).unlink(missing_ok=True)
                 raise
             filename = cand_name
+            written_path = (
+                proposals_dir / cand_name if proposals_fd is not None else confined_dir / cand_name
+            )
             break
 
-        if filename is None:
+        if filename is None or written_path is None:
             raise CuecraftError("无法为 Skill 提案分配唯一文件名")
 
-        proposal_path = proposals_dir / filename
+        proposal_path = written_path
         try:
             with db.write_tx(conn):
                 if verify_baseline:
@@ -622,13 +685,18 @@ def save_proposal(
                     summary=normalized_proposal.summary,
                 )
         except BaseException:
-            with contextlib.suppress(OSError):
-                os.unlink(filename, dir_fd=proposals_fd)
+            if proposals_fd is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(filename, dir_fd=proposals_fd)
+            else:
+                with contextlib.suppress(OSError):
+                    proposal_path.unlink(missing_ok=True)
             raise
         return version_id, proposal_path
     finally:
-        with contextlib.suppress(OSError):
-            os.close(proposals_fd)
+        if proposals_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(proposals_fd)
 
 
 def write_bundle_to_dir(bundle: SkillBundle, dest_dir: Path, *, expected_slug: str) -> None:
@@ -640,6 +708,7 @@ def write_bundle_to_dir(bundle: SkillBundle, dest_dir: Path, *, expected_slug: s
         os.O_CREAT
         | os.O_EXCL
         | os.O_WRONLY
+        | getattr(os, "O_BINARY", 0)
         | getattr(os, "O_NOFOLLOW", 0)
     )
     for rel, content in files.items():
@@ -709,18 +778,57 @@ def load_saved_proposal(
     if resolved_parent != expected_dir:
         raise CuecraftError(f"提案 #{version_id} 文件路径越出分组提案目录边界，拒绝读取")
 
-    proposals_fd = _open_confined_dir(
-        cfg.data_dir,
-        ("skill_history", profile.slug, "proposals"),
-        create=False,
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
     )
-    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
+    if _supports_confined_dir_fd():
+        proposals_fd = _open_confined_dir(
+            cfg.data_dir,
+            ("skill_history", profile.slug, "proposals"),
+            create=False,
+        )
         try:
-            fd = os.open(filename, open_flags, dir_fd=proposals_fd)
+            try:
+                fd = os.open(filename, open_flags, dir_fd=proposals_fd)
+            except OSError as e:
+                if e.errno == errno.ELOOP:
+                    raise CuecraftError(f"提案 #{version_id} 对应路径为符号链接，拒绝读取") from e
+                raise CuecraftError(
+                    f"提案 #{version_id} 的提案文件不存在：{proposal_path}"
+                ) from e
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise CuecraftError(f"提案 #{version_id} 目标不是常规文件，拒绝读取")
+                if st.st_size > _MAX_PROPOSAL_BYTES:
+                    max_mib = _MAX_PROPOSAL_BYTES // (1024 * 1024)
+                    raise CuecraftError(f"提案 #{version_id} 文件超过 {max_mib} MiB 上限，拒绝读取")
+                with os.fdopen(fd, "rb") as f:
+                    raw_bytes = f.read(_MAX_PROPOSAL_BYTES + 1)
+                    fd = -1
+            finally:
+                if fd >= 0:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(proposals_fd)
+    else:
+        confined_dir = _ensure_confined_dir_path(
+            cfg.data_dir,
+            ("skill_history", profile.slug, "proposals"),
+            create=False,
+        )
+        target_file = confined_dir / filename
+        if target_file.is_symlink():
+            raise CuecraftError(f"提案 #{version_id} 对应路径为符号链接，拒绝读取")
+        try:
+            if target_file.resolve().parent != confined_dir:
+                raise CuecraftError(f"提案 #{version_id} 文件路径越出分组提案目录边界，拒绝读取")
+            fd = os.open(target_file, open_flags)
         except OSError as e:
-            if e.errno == errno.ELOOP:
-                raise CuecraftError(f"提案 #{version_id} 对应路径为符号链接，拒绝读取") from e
             raise CuecraftError(
                 f"提案 #{version_id} 的提案文件不存在：{proposal_path}"
             ) from e
@@ -738,9 +846,6 @@ def load_saved_proposal(
             if fd >= 0:
                 with contextlib.suppress(OSError):
                     os.close(fd)
-    finally:
-        with contextlib.suppress(OSError):
-            os.close(proposals_fd)
 
     if len(raw_bytes) > _MAX_PROPOSAL_BYTES:
         max_mib = _MAX_PROPOSAL_BYTES // (1024 * 1024)
