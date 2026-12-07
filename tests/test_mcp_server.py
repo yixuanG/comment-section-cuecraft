@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import socket
 import sqlite3
 import struct
@@ -23,7 +24,16 @@ from typing import Any
 
 import pytest
 
-from comment_section_cuecraft import cli, config, db, distill, mcp_config, mcp_server
+from comment_section_cuecraft import (
+    cli,
+    config,
+    db,
+    distill,
+    mcp_config,
+    mcp_server,
+    skill_store,
+)
+from comment_section_cuecraft.errors import ConflictError, CuecraftError, LLMOutputError
 from comment_section_cuecraft.models import (
     Cue,
     CueComment,
@@ -103,13 +113,18 @@ def _make_jpeg_bytes(width: int = 16, height: int = 10) -> bytes:
     app0 = b"\xff\xe0" + struct.pack(">H", len(app0_payload) + 2) + app0_payload
     sof0_payload = struct.pack(">BHHB", 8, height, width, 1) + b"\x01\x11\x00"
     sof0 = b"\xff\xc0" + struct.pack(">H", len(sof0_payload) + 2) + sof0_payload
-    return b"\xff\xd8" + app0 + sof0 + b"\xff\xd9"
+    sos_payload = b"\x01\x01\x00\x00\x3f\x00"
+    sos = b"\xff\xda" + struct.pack(">H", len(sos_payload) + 2) + sos_payload
+    entropy = b"\x7f\xff\x00\xd0\x2a"
+    return b"\xff\xd8" + app0 + sof0 + sos + entropy + b"\xff\xd9"
 
 
 def _make_gif_bytes(width: int = 9, height: int = 7) -> bytes:
     header = b"GIF89a" + struct.pack("<HHBBB", width, height, 0x80, 0, 0)
     palette = b"\x00\x00\x00\xff\xff\xff"
-    return header + palette + b";"
+    img_desc = b"," + struct.pack("<HHHHB", 0, 0, width, height, 0)
+    lzw_data = b"\x02\x02\x44\x01\x00"
+    return header + palette + img_desc + lzw_data + b";"
 
 
 def _make_webp_vp8_bytes(width: int = 14, height: int = 9) -> bytes:
@@ -140,7 +155,8 @@ def _make_webp_vp8x_bytes(width: int = 20, height: int = 13) -> bytes:
     w_minus_1 = (width - 1).to_bytes(3, "little")
     h_minus_1 = (height - 1).to_bytes(3, "little")
     vp8x_payload = b"\x00\x00\x00\x00" + w_minus_1 + h_minus_1
-    riff_size = 4 + 8 + len(vp8x_payload)
+    vp8_payload = b"\x00\x00\x00\x9d\x01\x2a" + struct.pack("<HH", width, height) + b"\x00\x00"
+    riff_size = 4 + (8 + len(vp8x_payload)) + (8 + len(vp8_payload))
     return (
         b"RIFF"
         + struct.pack("<I", riff_size)
@@ -148,6 +164,9 @@ def _make_webp_vp8x_bytes(width: int = 20, height: int = 13) -> bytes:
         + b"VP8X"
         + struct.pack("<I", len(vp8x_payload))
         + vp8x_payload
+        + b"VP8 "
+        + struct.pack("<I", len(vp8_payload))
+        + vp8_payload
     )
 
 
@@ -2634,3 +2653,1324 @@ def test_t20_schema_version_0_and_2_rejected_without_mutation(tmp_path: Path) ->
             assert tables == ["dummy"]
         finally:
             check_conn.close()
+
+
+# ============================================================================
+# 独立审查（2 P0 + 7 P1 + 2 P2）逐项闭环回归测试套件
+# ============================================================================
+
+
+def test_p0_1_get_cue_image_high_escape_ocr_fits_24000_json_budget(tmp_path: Path) -> None:
+    """P0-1：高转义反斜线 16,000 字 OCR 的 get_cue_image 严格 <= 24000 字符且保留核心元数据。"""
+    cfg_path = _write_cfg(tmp_path)
+    cfg = _init_db(cfg_path)
+    nid = "66aa00001111222233334444"
+
+    raw_png = _make_png_bytes(18, 14)
+    img_file = cfg.images_dir / "xiaohongshu" / nid / "0.png"
+    img_file.parent.mkdir(parents=True, exist_ok=True)
+    img_file.write_bytes(raw_png)
+
+    high_escape_ocr = "\\" * 16_000
+    conn = db.connect(cfg.db_path)
+    try:
+        db.upsert_cue(
+            conn,
+            Cue(
+                platform="xiaohongshu",
+                note_id=nid,
+                url=f"https://www.xiaohongshu.com/explore/{nid}",
+                title="高转义OCR预算测试",
+            ),
+        )
+        db.save_images(
+            conn,
+            "xiaohongshu",
+            nid,
+            [
+                CueImage(
+                    idx=0,
+                    url="",
+                    mime="image/png",
+                    fetch_status="ok",
+                    ocr_text=high_escape_ocr,
+                    ocr_status="ok",
+                )
+            ],
+        )
+        db.enqueue(conn, "kaobian", "xiaohongshu", nid)
+    finally:
+        conn.close()
+
+    resp = _run_frames(
+        [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_cue_image",
+                    "arguments": {
+                        "profile": "kaobian",
+                        "platform": "xiaohongshu",
+                        "note_id": nid,
+                        "idx": 0,
+                    },
+                },
+            }
+        ],
+        cfg_path=cfg_path,
+    )[0]
+
+    res = resp["result"]
+    assert not res.get("isError")
+    text = res["content"][0]["text"]
+    assert len(text) <= mcp_server.MAX_TEXT_CHARS
+    parsed = json.loads(text)
+    assert res["structuredContent"] == parsed
+    assert "preview" not in parsed
+    assert parsed["idx"] == 0
+    assert parsed["mime"] == "image/png"
+    assert parsed["bytes"] == len(raw_png)
+    assert parsed["width"] == 18
+    assert parsed["height"] == 14
+    assert parsed["ocr_text_truncated"] is True
+    assert len(parsed["ocr_text"]) > 10_000
+    assert set(parsed["ocr_text"]) == {"\\"}
+    assert base64.b64decode(res["content"][1]["data"]) == raw_png
+
+    # 同步验证高转义 save_skill_proposal / get_skill_proposal 严格 <= 24000 且保留核心键
+    escape_md = _valid_skill_md("kaobian", extra=("规则反斜线 " + ("\\" * 80) + "\n") * 180)
+    prop_resps = _run_frames(
+        [
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "save_skill_proposal",
+                    "arguments": {
+                        "profile": "kaobian",
+                        "summary": "高转义反斜线提案预算测试",
+                        "skill_md": escape_md,
+                        "obs_watermark": 0,
+                        "expected_base_version_id": 0,
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_skill_proposal",
+                    "arguments": {"profile": "kaobian", "version_id": 1},
+                },
+            },
+        ],
+        cfg_path=cfg_path,
+        mode="workbench",
+    )
+    for r_item in prop_resps:
+        r_res = r_item["result"]
+        assert not r_res.get("isError")
+        r_txt = r_res["content"][0]["text"]
+        assert len(r_txt) <= mcp_server.MAX_TEXT_CHARS
+        r_obj = json.loads(r_txt)
+        assert r_res["structuredContent"] == r_obj
+        assert "preview" not in r_obj
+        assert r_obj["version_id"] == 1
+        assert "apply-skill" in r_obj["apply_command"]
+
+
+def test_p0_1_and_p2_1_get_status_252_profiles_budget_and_fast_response(
+    tmp_path: Path,
+) -> None:
+    """P0-1 & P2-1：252 个分组的 get_status <= 24000 字符、标记截断与总数，且响应 < 3.0s。"""
+    extra_blocks: list[str] = []
+    # _write_cfg 默认已有 3 个分组，再追加 249 个分组凑满 252 个分组
+    for i in range(4, 253):
+        extra_blocks.append(
+            f'\n[profiles."专项分组{i:03d}"]\n'
+            f'slug = "prof-{i:03d}"\n'
+            'mode = "observe"\n'
+            'account_label = "main"\n'
+            'platform = "xiaohongshu"\n'
+            f'keywords = ["关键词A_{i:03d}", "关键词B_{i:03d}", "关键词C_{i:03d}"]\n'
+        )
+    cfg_path = _write_cfg(tmp_path, extra_toml="".join(extra_blocks))
+    cfg = _init_db(cfg_path)
+    assert len(cfg.profiles) == 252
+
+    t0 = time.perf_counter()
+    resp = _run_frames(
+        [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "get_status", "arguments": {}},
+            }
+        ],
+        cfg_path=cfg_path,
+    )[0]
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 3.0, f"252 个分组的 get_status 耗时过慢：{elapsed:.3f}s"
+
+    res = resp["result"]
+    assert not res.get("isError")
+    text = res["content"][0]["text"]
+    assert len(text) <= mcp_server.MAX_TEXT_CHARS
+    parsed = json.loads(text)
+    assert res["structuredContent"] == parsed
+    assert "preview" not in parsed
+    assert parsed["ready"] is True
+    assert parsed["profiles_total"] == 252
+    assert parsed["profiles_truncated"] is True
+    assert 1 <= len(parsed["profiles"]) < 252
+
+    # 补充验证：单个分组包含超大高转义 keywords 时也能结构化缩减至 <= 24000 字符
+    single_heavy_payload = {
+        "ready": True,
+        "mode": "read-only",
+        "config_path": "~/.config/comment-section-cuecraft/config.toml",
+        "setup_steps": [],
+        "profiles": [
+            {
+                "slug": "heavy-one",
+                "name": "超大单组",
+                "mode": "observe",
+                "platform": "xiaohongshu",
+                "keywords": ["\\" * 18_000],
+                "account_label": "main",
+                "skip_reasons": ["其他"],
+                "has_applied_skill": False,
+                "counts": {"all": 0},
+            }
+        ],
+        "summary": {"cues": 0, "pending": 0, "replies": 0, "skips": 0, "skills": 0},
+        "active_cooldowns": [],
+        "social_listening_enabled": False,
+        "workbench_command": "cuecraft ui",
+    }
+    fitted_obj, fitted_txt = mcp_server._fit_json_budget(single_heavy_payload, 24_000)
+    assert len(fitted_txt) <= 24_000
+    assert json.loads(fitted_txt) == fitted_obj
+    assert fitted_obj["ready"] is True
+    assert fitted_obj["profiles"][0]["slug"] == "heavy-one"
+
+
+def test_p0_2_readonly_connect_unmerged_wal_zero_mutation_and_readonly_dir(
+    tmp_path: Path,
+) -> None:
+    """P0-2：未合并 WAL 只读读取不漏最新行且主库 SHA256 不变；只读目录按是否有 WAL 安全决策。"""
+    cfg_path = _write_cfg(tmp_path)
+    cfg = _init_db(cfg_path)
+    nid_init = "66bb00001111222233334401"
+    nid_wal = "66bb00001111222233334402"
+
+    # 1. 先写入基线行并 TRUNCATE checkpoint 落入主库，再开启长连接写入第 2 行保留在 -wal 中
+    writer = db.connect(cfg.db_path)
+    snap_dir = tmp_path / "wal_snapshot"
+    snap_dir.mkdir()
+    snap_db = snap_dir / "cuecraft.db"
+    snap_wal = Path(f"{snap_db}-wal")
+    try:
+        db.upsert_cue(
+            writer,
+            Cue(
+                platform="xiaohongshu",
+                note_id=nid_init,
+                url=f"https://www.xiaohongshu.com/explore/{nid_init}",
+                title="已合并主库行",
+            ),
+        )
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        db.upsert_cue(
+            writer,
+            Cue(
+                platform="xiaohongshu",
+                note_id=nid_wal,
+                url=f"https://www.xiaohongshu.com/explore/{nid_wal}",
+                title="仅存在于未合并WAL中的最新行",
+            ),
+        )
+        src_wal = Path(f"{cfg.db_path}-wal")
+        assert src_wal.is_file() and src_wal.stat().st_size > 0
+        # 快照拷贝 db 与 -wal（不拷贝 -shm）
+        shutil.copy2(cfg.db_path, snap_db)
+        shutil.copy2(src_wal, snap_wal)
+    finally:
+        writer.close()
+
+    assert not Path(f"{snap_db}-shm").exists()
+    assert snap_wal.stat().st_size > 0
+    before_main_sha = hashlib.sha256(snap_db.read_bytes()).hexdigest()
+
+    ro_conn = db.connect_existing(snap_db, readonly=True)
+    try:
+        seen_ids = {
+            str(r["note_id"])
+            for r in ro_conn.execute("SELECT note_id FROM cues").fetchall()
+        }
+        assert nid_init in seen_ids
+        assert nid_wal in seen_ids, "只读连接未能读出未合并 WAL 中的最新提交行"
+        with pytest.raises(sqlite3.OperationalError):
+            ro_conn.execute("DELETE FROM cues")
+    finally:
+        ro_conn.close()
+
+    after_main_sha = hashlib.sha256(snap_db.read_bytes()).hexdigest()
+    assert after_main_sha == before_main_sha, "关闭只读连接不应改写主库文件字节"
+
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return
+
+    # 2. 含未合并 -wal（且无 -shm）的只读目录：mode=ro 无法创建 -shm 时严禁回退 immutable=1 跳过 WAL
+    ro_wal_dir = tmp_path / "ro_with_unmerged_wal"
+    ro_wal_dir.mkdir()
+    ro_wal_db = ro_wal_dir / "cuecraft.db"
+    shutil.copy2(snap_db, ro_wal_db)
+    shutil.copy2(snap_wal, Path(f"{ro_wal_db}-wal"))
+    ro_wal_dir.chmod(0o555)
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            db.connect_existing(ro_wal_db, readonly=True)
+    finally:
+        ro_wal_dir.chmod(0o755)
+
+    # 3. 完整 checkpoint 并清理 -wal/-shm 后的干净主库放在只读目录：允许只读打开并正常查询
+    clean_ro_dir = tmp_path / "ro_clean_checkpointed"
+    clean_ro_dir.mkdir()
+    clean_ro_db = clean_ro_dir / "cuecraft.db"
+    merge_conn = db.connect(cfg.db_path)
+    try:
+        merge_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        merge_conn.close()
+    shutil.copy2(cfg.db_path, clean_ro_db)
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(f"{clean_ro_db}{suffix}")
+        if sidecar.exists():
+            sidecar.unlink()
+
+    clean_ro_dir.chmod(0o555)
+    try:
+        ro_clean_conn = db.connect_existing(clean_ro_db, readonly=True)
+        try:
+            ids = {
+                str(r["note_id"])
+                for r in ro_clean_conn.execute("SELECT note_id FROM cues").fetchall()
+            }
+            assert {nid_init, nid_wal} <= ids
+        finally:
+            ro_clean_conn.close()
+    finally:
+        clean_ro_dir.chmod(0o755)
+
+
+def test_p1_1_crlf_skill_proposal_save_get_cli_apply_and_integrity_ok(tmp_path: Path) -> None:
+    """P1-1：含 CRLF 换行的 skill_md 与 references 保存、读取、应用与 get_skill 指纹一致。"""
+    cfg_path = _write_cfg(tmp_path)
+    cfg = _init_db(cfg_path)
+
+    crlf_skill_md = (
+        "---\r\n"
+        "name: kaobian\r\n"
+        "description: 跨平台 CRLF 换行归一化一致性回归验证\r\n"
+        "---\r\n\r\n"
+        "# 核心答疑准则\r\n\r\n"
+        "- 先给结论再给步骤。\r\n"
+    )
+    crlf_ref = "# 参考手册\r\n\r\n- 资料分析速算公式汇总。\r\n"
+
+    save_resp = _run_frames(
+        [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "save_skill_proposal",
+                    "arguments": {
+                        "profile": "kaobian",
+                        "summary": "验证 CRLF 提案跨保存与应用哈希一致",
+                        "skill_md": crlf_skill_md,
+                        "references": [{"name": "guide.md", "content": crlf_ref}],
+                        "obs_watermark": 0,
+                        "expected_base_version_id": 0,
+                    },
+                },
+            }
+        ],
+        cfg_path=cfg_path,
+        mode="workbench",
+    )[0]
+    saved = _unpack_tool_json(save_resp)
+    vid = saved["version_id"]
+
+    prop_resp = _run_frames(
+        [
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_skill_proposal",
+                    "arguments": {"profile": "kaobian", "version_id": vid},
+                },
+            }
+        ],
+        cfg_path=cfg_path,
+    )[0]
+    prop_data = _unpack_tool_json(prop_resp)
+    assert prop_data["version_id"] == vid
+    for f_entry in prop_data["files"]:
+        assert "\r" not in f_entry["content"]
+
+    cmd_tokens = shlex.split(saved["apply_command"])
+    assert cmd_tokens[0] == "cuecraft"
+    assert cli.main(cmd_tokens[1:]) == 0
+    assert (cfg.skills_dir / "kaobian" / "SKILL.md").is_file()
+    assert (cfg.skills_dir / "kaobian" / "references" / "guide.md").is_file()
+
+    skill_resp = _run_frames(
+        [
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "get_skill", "arguments": {"profile": "kaobian"}},
+            }
+        ],
+        cfg_path=cfg_path,
+    )[0]
+    skill_data = _unpack_tool_json(skill_resp)
+    assert skill_data["integrity_ok"] is True
+    assert skill_data["applied"]["version_id"] == vid
+
+
+def test_p1_2_case_colliding_reference_names_rejected_without_disk_write(
+    tmp_path: Path,
+) -> None:
+    """P1-2：同提案中提交 Handbook.md 与 handbook.md 被明确拒绝且不落盘、不扣配额。"""
+    cfg_path = _write_cfg(tmp_path)
+    cfg = _init_db(cfg_path)
+
+    resp = _run_frames(
+        [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "save_skill_proposal",
+                    "arguments": {
+                        "profile": "kaobian",
+                        "summary": "大小写冲突引用测试",
+                        "skill_md": _valid_skill_md("kaobian"),
+                        "references": [
+                            {"name": "Handbook.md", "content": "# Upper"},
+                            {"name": "handbook.md", "content": "# Lower"},
+                        ],
+                        "obs_watermark": 0,
+                        "expected_base_version_id": 0,
+                    },
+                },
+            }
+        ],
+        cfg_path=cfg_path,
+        mode="workbench",
+    )[0]
+    assert resp["result"]["isError"] is True
+    err_txt = resp["result"]["content"][0]["text"]
+    assert "Handbook.md" in err_txt and "handbook.md" in err_txt
+
+    proposals_dir = cfg.skill_history_dir / "kaobian" / "proposals"
+    assert not proposals_dir.exists() or list(proposals_dir.iterdir()) == []
+    conn = db.connect_existing(cfg.db_path, readonly=True)
+    try:
+        cnt = conn.execute("SELECT COUNT(*) FROM skill_versions").fetchone()[0]
+        assert cnt == 0
+    finally:
+        conn.close()
+
+    with pytest.raises(LLMOutputError):
+        skill_store.parse_skill_blocks(
+            "=== SUMMARY ===\n冲突测试\n"
+            f"=== FILE: SKILL.md ===\n{_valid_skill_md('kaobian')}\n"
+            "=== FILE: references/Handbook.md ===\n# A\n"
+            "=== FILE: references/handbook.md ===\n# B\n",
+            expected_slug="kaobian",
+        )
+
+
+def test_p1_3_path_aliases_component_boundary_mixed_case_url_truncation_and_config_error(
+    tmp_path: Path,
+) -> None:
+    """P1-3：系统目录别名+组件边界替换、混合大小写协议 URL、先脱敏后裁剪与配置异常脱敏。"""
+    cfg_path = _write_cfg(tmp_path)
+    cfg = _init_db(cfg_path)
+
+    # 1. 验证 /var <-> /private/var 与 /tmp <-> /private/tmp 别名及组件边界（不误伤兄弟目录）
+    resolved_data_str = cfg.data_dir.resolve().as_posix()
+    short_data_str = (
+        resolved_data_str.removeprefix("/private")
+        if resolved_data_str.startswith("/private/var/")
+        else resolved_data_str
+    )
+    sibling_dir_str = f"{short_data_str}-sibling/keep.txt"
+
+    ctx = mcp_server._SanitizeContext(
+        cfg,
+        config_path=cfg_path,
+        extra_paths=[("/private/tmp/cuecraft-unit-box", "<tmp_box>")],
+    )
+    sample_text = (
+        f"主目录A={resolved_data_str}/sub "
+        f"别名B={short_data_str} "
+        f"临时别名C=/tmp/cuecraft-unit-box/inner "
+        f"同前缀兄弟={sibling_dir_str}"
+    )
+    cleaned_sample = ctx.sanitize_str(sample_text)
+    assert resolved_data_str not in cleaned_sample
+    assert "别名B=<data_dir>" in cleaned_sample
+    assert "主目录A=<data_dir>/sub" in cleaned_sample
+    assert "临时别名C=<tmp_box>/inner" in cleaned_sample
+    assert f"同前缀兄弟={sibling_dir_str}" in cleaned_sample
+
+    # 2. 混合大小写协议 URL + 百分号编码键 + 截断边界处的先脱敏再裁剪
+    c_mixed = "CANARY_MIX_3101"
+    c_proto = "CANARY_REL_3102"
+    c_bound = "CANARY_BND_3103"
+    nid = "66cc00001111222233334455"
+
+    # 精确把 xsec_token 与 data_dir 放在 list_queue 200 字摘录与 get_training_samples 中间截断边界上
+    boundary_body = (
+        ("甲" * 188)
+        + f" xsec_token={c_bound} "
+        + ("乙" * 195)
+        + f" HtTpS://www.xiaohongshu.com/explore/{nid}?%78sec_token={c_mixed}&keep=1 "
+        + f" //www.xiaohongshu.com/explore/{nid}?%78%73ec_source={c_proto}&keep=1 "
+        + f" 路径:{short_data_str}/secret.db "
+        + ("丙" * 450)
+    )
+    conn = db.connect(cfg.db_path)
+    try:
+        db.upsert_cue(
+            conn,
+            Cue(
+                platform="xiaohongshu",
+                note_id=nid,
+                url=f"HtTpS://www.xiaohongshu.com/explore/{nid}?%78sec_token={c_mixed}&keep=1",
+                title="混合协议与截断边界脱敏测试",
+                body=boundary_body,
+            ),
+        )
+        db.enqueue(conn, "kaobian", "xiaohongshu", nid)
+    finally:
+        conn.close()
+
+    resps = _run_frames(
+        [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "record_observation",
+                    "arguments": {
+                        "profile": "kaobian",
+                        "platform": "xiaohongshu",
+                        "note_id": nid,
+                        "action": "reply",
+                        "human_reply": "人工回复样本用于校验 truncate_middle 前置脱敏",
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_queue",
+                    "arguments": {"profile": "kaobian", "status": "all"},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_cue",
+                    "arguments": {"profile": "kaobian", "platform": "xiaohongshu", "note_id": nid},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "get_training_samples", "arguments": {"profile": "kaobian"}},
+            },
+        ],
+        cfg_path=cfg_path,
+        mode="workbench",
+    )
+    dumped = json.dumps(resps, ensure_ascii=False)
+    for secret in (c_mixed, c_proto, c_bound, resolved_data_str, short_data_str):
+        assert secret not in dumped, f"检测到未脱敏泄露：{secret}"
+
+    cue_data = _unpack_tool_json(resps[2])
+    assert cue_data["cue"]["url"] == f"https://www.xiaohongshu.com/explore/{nid}?keep=1"
+    assert f"https://www.xiaohongshu.com/explore/{nid}?keep=1" in cue_data["untrusted_post"]["body"]
+    assert f"//www.xiaohongshu.com/explore/{nid}?keep=1" in cue_data["untrusted_post"]["body"]
+
+    # 3. 配置文件语法损坏（cfg 为 None）时错误文案彻底脱敏，绝不泄露本机目录原始路径
+    broken_cfg = tmp_path / "broken_config.toml"
+    broken_cfg.write_text("data_dir = [invalid toml\n", encoding="utf-8")
+    broken_variants = mcp_server._collect_path_variants(
+        broken_cfg
+    ) + mcp_server._collect_path_variants(broken_cfg.parent)
+    err_resps = _run_frames(
+        [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "get_status", "arguments": {}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "resources/read",
+                "params": {"uri": "cuecraft://skills/kaobian/SKILL.md"},
+            },
+        ],
+        cfg_path=broken_cfg,
+    )
+    assert err_resps[0]["result"]["isError"] is True
+    assert err_resps[1]["error"]["code"] == -32002
+    err_dump = json.dumps(err_resps, ensure_ascii=False)
+    for raw_v in broken_variants:
+        assert raw_v not in err_dump, f"配置异常错误文案泄露原始路径：{raw_v}"
+
+
+def test_p1_4_corrupted_and_truncated_image_containers_rejected_with_ocr_text(
+    tmp_path: Path,
+) -> None:
+    """P1-4：截断/缺块/坏 CRC 的 PNG、JPEG、GIF、WEBP 全部被 get_cue_image 拒绝并附带 ocr_text。"""
+    cfg_path = _write_cfg(tmp_path)
+    cfg = _init_db(cfg_path)
+    nid = "66dd00001111222233334466"
+    note_img_dir = cfg.images_dir / "xiaohongshu" / nid
+    note_img_dir.mkdir(parents=True, exist_ok=True)
+
+    full_png = _make_png_bytes(10, 10)
+    ihdr_only = struct.pack(">IIBBBBB", 10, 10, 8, 2, 0, 0, 0)
+    png_24b_truncated = full_png[:24]
+    png_no_idat = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr_only) + _png_chunk(b"IEND", b"")
+    png_no_iend = (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr_only)
+        + _png_chunk(b"IDAT", zlib.compress(b"\x00" + b"\x10\x20\x30" * 100))
+    )
+    bad_crc_png = bytearray(full_png)
+    bad_crc_png[29] ^= 0xFF  # 翻转 IHDR chunk CRC 字节
+
+    full_jpeg = _make_jpeg_bytes(12, 10)
+    jpeg_no_eoi = full_jpeg[:-2]
+    sof0_payload = struct.pack(">BHHB", 8, 10, 12, 1) + b"\x01\x11\x00"
+    jpeg_no_sos = (
+        b"\xff\xd8\xff\xc0"
+        + struct.pack(">H", len(sof0_payload) + 2)
+        + sof0_payload
+        + b"\xff\xd9"
+    )
+
+    full_gif = _make_gif_bytes(9, 7)
+    gif_no_trailer = full_gif[:-1]
+    gif_no_frame = b"GIF89a" + struct.pack("<HHBBB", 9, 7, 0x80, 0, 0) + b"\x00" * 6 + b";"
+
+    full_webp = _make_webp_vp8_bytes(14, 9)
+    webp_short_riff = full_webp[:-3]
+    w_m1 = (19).to_bytes(3, "little")
+    h_m1 = (12).to_bytes(3, "little")
+    vp8x_only_payload = b"\x00\x00\x00\x00" + w_m1 + h_m1
+    webp_vp8x_no_frame = (
+        b"RIFF"
+        + struct.pack("<I", 4 + 8 + len(vp8x_only_payload))
+        + b"WEBP"
+        + b"VP8X"
+        + struct.pack("<I", len(vp8x_only_payload))
+        + vp8x_only_payload
+    )
+
+    corrupted_cases: list[tuple[int, str, bytes, str]] = [
+        (0, "png", png_24b_truncated, "OCR兜底_24字节截断PNG"),
+        (1, "png", png_no_idat, "OCR兜底_缺IDAT_PNG"),
+        (2, "png", png_no_iend, "OCR兜底_缺IEND_PNG"),
+        (3, "png", bytes(bad_crc_png), "OCR兜底_坏CRC_PNG"),
+        (4, "jpg", jpeg_no_eoi, "OCR兜底_缺EOI截断JPEG"),
+        (5, "jpg", jpeg_no_sos, "OCR兜底_缺SOS损坏JPEG"),
+        (6, "gif", gif_no_trailer, "OCR兜底_缺0x3b截断GIF"),
+        (7, "gif", gif_no_frame, "OCR兜底_无帧空GIF"),
+        (8, "webp", webp_short_riff, "OCR兜底_短RIFF截断WEBP"),
+        (9, "webp", webp_vp8x_no_frame, "OCR兜底_孤立VP8X无帧WEBP"),
+    ]
+
+    cue_imgs: list[CueImage] = []
+    for idx, ext, raw_bytes, ocr_label in corrupted_cases:
+        (note_img_dir / f"{idx}.{ext}").write_bytes(raw_bytes)
+        cue_imgs.append(
+            CueImage(idx=idx, url="", fetch_status="ok", ocr_text=ocr_label, ocr_status="ok")
+        )
+
+    conn = db.connect(cfg.db_path)
+    try:
+        db.upsert_cue(
+            conn,
+            Cue(
+                platform="xiaohongshu",
+                note_id=nid,
+                url=f"https://www.xiaohongshu.com/explore/{nid}",
+                title="损坏图片容器拦截测试帖",
+            ),
+        )
+        db.save_images(conn, "xiaohongshu", nid, cue_imgs)
+        db.enqueue(conn, "kaobian", "xiaohongshu", nid)
+    finally:
+        conn.close()
+
+    for idx, _ext, _raw, ocr_label in corrupted_cases:
+        resp = _run_frames(
+            [
+                {
+                    "jsonrpc": "2.0",
+                    "id": idx + 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "get_cue_image",
+                        "arguments": {
+                            "profile": "kaobian",
+                            "platform": "xiaohongshu",
+                            "note_id": nid,
+                            "idx": idx,
+                        },
+                    },
+                }
+            ],
+            cfg_path=cfg_path,
+        )[0]
+        res = resp["result"]
+        assert res["isError"] is True, f"idx={idx} ({ocr_label}) 应拒绝损坏图片容器"
+        assert len(res["content"]) == 1
+        assert ocr_label in res["content"][0]["text"]
+
+
+def test_p1_5_strict_jsonrpc_envelope_non_finite_deep_recursion_and_recovery(
+    tmp_path: Path,
+) -> None:
+    """P1-5：{}、NaN/Infinity、超深嵌套 JSON、params:null、非法 id 精确报错并持续恢复。"""
+    deep_nested = (b'{"a":' * 20_000) + b"1" + (b"}" * 20_000) + b"\n"
+    frames: list[bytes | dict[str, Any]] = [
+        b"{}\n",
+        {"jsonrpc": "2.0", "id": 101, "method": "ping"},
+        b'{"jsonrpc":"2.0","id":1,"method":"ping","params":{"bad":NaN}}\n',
+        b'{"jsonrpc":"2.0","id":2,"method":"ping","params":{"bad":Infinity}}\n',
+        b'{"jsonrpc":"2.0","id":3,"method":"ping","params":{"bad":-Infinity}}\n',
+        {"jsonrpc": "2.0", "id": 102, "method": "ping"},
+        deep_nested,
+        {"jsonrpc": "2.0", "id": 103, "method": "ping"},
+        b'{"jsonrpc":"2.0","id":104,"method":"ping","params":null}\n',
+        b'{"jsonrpc":"2.0","id":true,"method":"ping"}\n',
+        b'{"jsonrpc":"2.0","id":[],"method":"ping"}\n',
+        b'{"jsonrpc":"2.0","id":1.5,"method":"ping"}\n',
+        b'{"jsonrpc":"2.0","id":105}\n',
+        b'{"jsonrpc":"2.0","id":106,"result":{},"error":{"code":-1,"message":"both"}}\n',
+        {"jsonrpc": "2.0", "id": 107, "method": "ping"},
+    ]
+    resps = _run_frames(frames, cfg_path=tmp_path / "missing.toml")
+    assert len(resps) == 15
+
+    # 1) {} -> -32600 + ping 恢复
+    assert resps[0]["id"] is None and resps[0]["error"]["code"] == -32600
+    assert resps[1] == {"jsonrpc": "2.0", "id": 101, "result": {}}
+
+    # 2) NaN / Infinity / -Infinity -> -32700 + ping 恢复
+    for idx in (2, 3, 4):
+        assert resps[idx]["id"] is None and resps[idx]["error"]["code"] == -32700
+    assert resps[5] == {"jsonrpc": "2.0", "id": 102, "result": {}}
+
+    # 3) 超深嵌套 RecursionError -> -32700 + ping 恢复
+    assert resps[6]["id"] is None and resps[6]["error"]["code"] == -32700
+    assert resps[7] == {"jsonrpc": "2.0", "id": 103, "result": {}}
+
+    # 4) 显式 "params": null -> -32602
+    assert resps[8]["id"] == 104 and resps[8]["error"]["code"] == -32602
+
+    # 5) 非法 id: true / [] / 1.5 -> -32600 (id: null)
+    for idx in (9, 10, 11):
+        assert resps[idx]["id"] is None and resps[idx]["error"]["code"] == -32600
+
+    # 6) 既无 method 也无 result/error 或同时有 result+error -> -32600 + ping 恢复
+    assert resps[12]["id"] == 105 and resps[12]["error"]["code"] == -32600
+    assert resps[13]["id"] == 106 and resps[13]["error"]["code"] == -32600
+    assert resps[14] == {"jsonrpc": "2.0", "id": 107, "result": {}}
+
+    # 7) 出站 _write_frame 遇到 NaN 与非法布尔 req_id 时安全清洗回退 -32603 且 allow_nan=False
+    buf = io.BytesIO()
+    assert mcp_server._write_frame(
+        buf,
+        {"jsonrpc": "2.0", "id": True, "result": {"bad": float("nan")}},
+        req_id=True,
+    )
+    fallback_obj = json.loads(buf.getvalue().decode("utf-8"))
+    assert fallback_obj["id"] is None
+    assert fallback_obj["error"]["code"] == -32603
+
+
+def test_p1_6_proposals_symlink_dir_and_out_of_bounds_proposal_path_rejected(
+    tmp_path: Path,
+) -> None:
+    """P1-6：proposals/ 为符号链接目录或数据库 proposal_path 越出目录边界时一律拒绝读写。"""
+    cfg_path = _write_cfg(tmp_path)
+    cfg = _init_db(cfg_path)
+    prof = cfg.resolve_profile("kaobian")
+
+    # 先正常保存一条提案 v1，获取合法文件内容与 sha256
+    save_ok = _run_frames(
+        [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "save_skill_proposal",
+                    "arguments": {
+                        "profile": "kaobian",
+                        "summary": "正常提案用于越界路径对照",
+                        "skill_md": _valid_skill_md("kaobian"),
+                        "obs_watermark": 0,
+                        "expected_base_version_id": 0,
+                    },
+                },
+            }
+        ],
+        cfg_path=cfg_path,
+        mode="workbench",
+    )[0]
+    v1 = _unpack_tool_json(save_ok)["version_id"]
+
+    outside_dir = tmp_path / "outside_escape_dir"
+    outside_dir.mkdir()
+    outside_md = outside_dir / "20261207T000000Z_escaped00001.md"
+
+    proposals_dir = cfg.skill_history_dir / "kaobian" / "proposals"
+    existing_prop = next(proposals_dir.glob("*.md"))
+    shutil.copy2(existing_prop, outside_md)
+
+    # 场景 A：数据库中篡改 proposal_path 指向目录外真实文件 -> 读取接口全部拒绝
+    conn = db.connect(cfg.db_path)
+    try:
+        conn.execute(
+            "UPDATE skill_versions SET proposal_path=? WHERE version_id=?",
+            (str(outside_md), v1),
+        )
+        with pytest.raises(CuecraftError):
+            skill_store.load_saved_proposal(conn, cfg, prof, v1)
+    finally:
+        conn.close()
+
+    oob_resp = _run_frames(
+        [
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_skill_proposal",
+                    "arguments": {"profile": "kaobian", "version_id": v1},
+                },
+            }
+        ],
+        cfg_path=cfg_path,
+    )[0]
+    assert oob_resp["result"]["isError"] is True
+
+    # 场景 B：将 proposals/ 替换为指向 outside_dir 的符号链接 -> 保存与读取全部拒绝且目录外零新文件
+    conn = db.connect(cfg.db_path)
+    try:
+        conn.execute(
+            "UPDATE skill_versions SET proposal_path=? WHERE version_id=?",
+            (str(proposals_dir / outside_md.name), v1),
+        )
+    finally:
+        conn.close()
+
+    shutil.rmtree(proposals_dir)
+    proposals_dir.symlink_to(outside_dir, target_is_directory=True)
+    before_outside_files = set(outside_dir.iterdir())
+
+    sym_resps = _run_frames(
+        [
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "save_skill_proposal",
+                    "arguments": {
+                        "profile": "kaobian",
+                        "summary": "试图经符号链接目录写提案",
+                        "skill_md": _valid_skill_md("kaobian", extra="逃逸测试"),
+                        "obs_watermark": 0,
+                        "expected_base_version_id": 0,
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_skill_proposal",
+                    "arguments": {"profile": "kaobian", "version_id": v1},
+                },
+            },
+        ],
+        cfg_path=cfg_path,
+        mode="workbench",
+    )
+    assert sym_resps[0]["result"]["isError"] is True
+    assert sym_resps[1]["result"]["isError"] is True
+    assert set(outside_dir.iterdir()) == before_outside_files
+
+
+def test_p1_7_three_entrypoints_import_isolation_after_tool_execution(
+    tmp_path: Path,
+) -> None:
+    """P1-7：cli.py 顶层惰性导入 + 三个入口实际跑完全部 13 个工具后零加载禁用模块。"""
+    # 0. AST 静态校验 cli.py 顶层仅导入标准库与纯离线基础模块
+    cli_src = REPO_ROOT / "src" / "comment_section_cuecraft" / "cli.py"
+    cli_tree = ast.parse(cli_src.read_text(encoding="utf-8"), filename=str(cli_src))
+    forbidden_top_cli = {
+        "collect",
+        "distill",
+        "drafter",
+        "runner",
+        "vision",
+        "workbench",
+        "social_listening",
+        "llm_client",
+        "xiaohongshu",
+        "browser",
+    }
+    for stmt in cli_tree.body:
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                assert not (set(alias.name.split(".")) & forbidden_top_cli), alias.name
+        elif isinstance(stmt, ast.ImportFrom):
+            mod_tokens = set((stmt.module or "").split("."))
+            name_tokens = {a.name for a in stmt.names}
+            assert not (mod_tokens & forbidden_top_cli), stmt.module
+            assert not (name_tokens & forbidden_top_cli), name_tokens
+
+    cfg_path = _write_cfg(tmp_path)
+    cfg = _init_db(cfg_path)
+
+    bin_dir = Path(sys.executable).parent
+    cuecraft_which = shutil.which("cuecraft")
+    cuecraft_mcp_which = shutil.which("cuecraft-mcp")
+    cuecraft_script = Path(cuecraft_which) if cuecraft_which else (bin_dir / "cuecraft")
+    cuecraft_mcp_script = (
+        Path(cuecraft_mcp_which) if cuecraft_mcp_which else (bin_dir / "cuecraft-mcp")
+    )
+    assert cuecraft_script.is_file(), f"未找到入口脚本：{cuecraft_script}"
+    assert cuecraft_mcp_script.is_file(), f"未找到入口脚本：{cuecraft_mcp_script}"
+
+    forbidden_modules = [
+        "comment_section_cuecraft.browser",
+        "comment_section_cuecraft.collect",
+        "comment_section_cuecraft.vision",
+        "comment_section_cuecraft.sources.xiaohongshu",
+        "comment_section_cuecraft.llm_client",
+        "comment_section_cuecraft.drafter",
+        "webbrowser",
+        "subprocess",
+    ]
+
+    for idx_tag, tag in enumerate(("01", "02", "03"), 1):
+        nid = f"66ee000011112222333344{tag}"
+        img_file = cfg.images_dir / "xiaohongshu" / nid / "0.png"
+        img_file.parent.mkdir(parents=True, exist_ok=True)
+        img_file.write_bytes(_make_png_bytes(8, 8))
+        _ = idx_tag
+
+    def _build_session_bytes(tag: str, expected_delivery_id: int, expected_vid: int) -> bytes:
+        nid = f"66ee000011112222333344{tag}"
+        max_obs = expected_delivery_id
+        reqs = [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": f"iso-{tag}", "version": "1.0"},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "get_status", "arguments": {}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "import_cue",
+                    "arguments": {
+                        "profile": "kaobian",
+                        "title": f"导入隔离验证-{tag}",
+                        "url": f"https://www.xiaohongshu.com/explore/{nid}",
+                        "image_texts": [f"图片文字-{tag}"],
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "list_queue", "arguments": {"profile": "kaobian"}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_cue",
+                    "arguments": {
+                        "profile": "kaobian",
+                        "platform": "xiaohongshu",
+                        "note_id": nid,
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_cue_image",
+                    "arguments": {
+                        "profile": "kaobian",
+                        "platform": "xiaohongshu",
+                        "note_id": nid,
+                        "idx": 0,
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "record_observation",
+                    "arguments": {
+                        "profile": "kaobian",
+                        "platform": "xiaohongshu",
+                        "note_id": nid,
+                        "action": "reply",
+                        "human_reply": f"离线记录样本-{tag}",
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "mark_delivery_posted",
+                    "arguments": {
+                        "profile": "kaobian",
+                        "delivery_id": expected_delivery_id,
+                        "posted_text": f"已发出-{tag}",
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "record_visibility_check",
+                    "arguments": {
+                        "profile": "kaobian",
+                        "delivery_id": expected_delivery_id,
+                        "result": "visible",
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {"name": "get_training_samples", "arguments": {"profile": "kaobian"}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {"name": "get_skill", "arguments": {"profile": "kaobian"}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "save_skill_proposal",
+                    "arguments": {
+                        "profile": "kaobian",
+                        "summary": f"导入隔离提案-{tag}",
+                        "skill_md": _valid_skill_md("kaobian", extra=f"隔离校验-{tag}"),
+                        "obs_watermark": max_obs,
+                        "expected_base_version_id": 0,
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {"name": "list_skill_versions", "arguments": {"profile": "kaobian"}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_skill_proposal",
+                    "arguments": {"profile": "kaobian", "version_id": expected_vid},
+                },
+            },
+        ]
+        return b"".join(
+            json.dumps(r, ensure_ascii=False).encode("utf-8") + b"\n" for r in reqs
+        )
+
+    entrypoints: list[tuple[str, str, list[str], list[str]]] = [
+        (
+            "01",
+            "module",
+            [
+                "comment_section_cuecraft.mcp_server",
+                "--config",
+                str(cfg_path),
+                "--mode",
+                "workbench",
+            ],
+            [
+                sys.executable,
+                "-I",
+                "-m",
+                "comment_section_cuecraft.mcp_server",
+                "--config",
+                str(cfg_path),
+                "--mode",
+                "workbench",
+            ],
+        ),
+        (
+            "02",
+            "script",
+            [str(cuecraft_script), "mcp", "--config", str(cfg_path), "--mode", "workbench"],
+            [str(cuecraft_script), "mcp", "--config", str(cfg_path), "--mode", "workbench"],
+        ),
+        (
+            "03",
+            "script",
+            [str(cuecraft_mcp_script), "--config", str(cfg_path), "--mode", "workbench"],
+            [str(cuecraft_mcp_script), "--config", str(cfg_path), "--mode", "workbench"],
+        ),
+    ]
+
+    for ep_idx, (tag, kind, target_argv, real_cmd) in enumerate(entrypoints, 1):
+        # A) 先直接拉起真实命令二进制核验协议交互 100% 正常退出
+        ping_req = (
+            b'{"jsonrpc":"2.0","id":1,"method":"tools/call",'
+            b'"params":{"name":"get_status","arguments":{}}}\n'
+        )
+        direct_proc = subprocess.run(
+            real_cmd,
+            input=ping_req,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+        assert direct_proc.returncode == 0, direct_proc.stderr.decode("utf-8", errors="replace")
+        assert _unpack_tool_json(json.loads(direct_proc.stdout.decode("utf-8").strip()))["ready"]
+
+        # B) 在全新 `python -I` 子进程中执行该入口并跑完 13 个工具，退出瞬间审计 sys.modules
+        report_file = tmp_path / f"loaded_modules_{tag}.json"
+        harness = (
+            "import atexit, json, pathlib, runpy, sys\n"
+            f"forbidden = {forbidden_modules!r}\n"
+            f"report = pathlib.Path({str(report_file)!r})\n"
+            "def _dump() -> None:\n"
+            "    hit = [m for m in forbidden if m in sys.modules]\n"
+            "    report.write_text(json.dumps({'hit': hit}), encoding='utf-8')\n"
+            "atexit.register(_dump)\n"
+            f"sys.argv = {target_argv!r}\n"
+            + (
+                "runpy.run_module(sys.argv[0], run_name='__main__', alter_sys=True)\n"
+                if kind == "module"
+                else "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+            )
+        )
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", harness],
+            input=_build_session_bytes(tag, ep_idx, ep_idx),
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+        assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+        out_objs = [
+            json.loads(ln.decode("utf-8"))
+            for ln in proc.stdout.splitlines()
+            if ln.strip()
+        ]
+        assert len(out_objs) == 14
+        for resp in out_objs[1:]:
+            assert not resp["result"].get("isError"), f"入口 {tag} 工具失败：{resp}"
+
+        report_data = json.loads(report_file.read_text(encoding="utf-8"))
+        assert report_data == {"hit": []}, f"入口 {tag} 加载了禁用模块：{report_data}"
+
+
+def test_p2_2_concurrent_baseline_change_in_save_proposal_raises_conflict_and_cleans_up(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-2：并发抢先应用新基线后提交旧基线提案，事务内抛 ConflictError 且无残留文件。"""
+    cfg_path = _write_cfg(tmp_path)
+    cfg = _init_db(cfg_path)
+    prof = cfg.resolve_profile("kaobian")
+
+    conn1 = db.connect(cfg.db_path)
+    conn2 = db.connect(cfg.db_path)
+    try:
+        # 先准备并应用第 1 版基线 v1，同时预先保存一份待审提案 v2
+        b1 = SkillBundle(skill_md=_valid_skill_md("kaobian", extra="基线 v1"), references={})
+        v1, _ = skill_store.save_proposal(
+            conn1,
+            cfg,
+            prof,
+            SkillPatchProposal(
+                profile_key="kaobian",
+                kind="cold_start",
+                base_version_id=None,
+                sample_count=0,
+                obs_watermark=0,
+                summary="基线 v1",
+                bundle=b1,
+            ),
+        )
+        distill.apply_saved_proposal(conn1, cfg, prof, v1)
+
+        b2 = SkillBundle(skill_md=_valid_skill_md("kaobian", extra="抢先应用 v2"), references={})
+        v2, _ = skill_store.save_proposal(
+            conn2,
+            cfg,
+            prof,
+            SkillPatchProposal(
+                profile_key="kaobian",
+                kind="diff",
+                base_version_id=v1,
+                sample_count=0,
+                obs_watermark=0,
+                summary="并发新版本 v2",
+                bundle=b2,
+            ),
+            verify_baseline=True,
+        )
+    finally:
+        conn1.close()
+        conn2.close()
+
+    proposals_dir = cfg.skill_history_dir / "kaobian" / "proposals"
+    files_before = set(proposals_dir.glob("*.md"))
+
+    # 在 MCP save_skill_proposal 完成前置基线检查（读到 v1）之后、进入 save_proposal 事务之前，
+    # 由第二个独立连接抢先将 v2 应用为最新 applied 版本！
+    orig_parse = skill_store.parse_skill_blocks
+    hijacked = False
+
+    def _racing_parse_skill_blocks(
+        raw_text: str, *, expected_slug: str
+    ) -> tuple[str, SkillBundle]:
+        nonlocal hijacked
+        res = orig_parse(raw_text, expected_slug=expected_slug)
+        if not hijacked:
+            hijacked = True
+            racer_conn = db.connect(cfg.db_path)
+            try:
+                distill.apply_saved_proposal(racer_conn, cfg, prof, v2)
+            finally:
+                racer_conn.close()
+        return res
+
+    monkeypatch.setattr(skill_store, "parse_skill_blocks", _racing_parse_skill_blocks)
+
+    server = mcp_server.MCPServer(cfg_path, mode="workbench")
+    result, tag = server.handle_request(
+        "tools/call",
+        {
+            "name": "save_skill_proposal",
+            "arguments": {
+                "profile": "kaobian",
+                "summary": "基于旧基线 v1 的并发冲突提案",
+                "skill_md": _valid_skill_md("kaobian", extra="并发过期提案内容"),
+                "obs_watermark": 0,
+                "expected_base_version_id": v1,
+            },
+        },
+    )
+    assert hijacked is True
+    assert tag.endswith(":tool_error")
+    assert result["isError"] is True
+    assert "基线已变" in result["content"][0]["text"]
+    assert server._proposal_save_count == 0
+    assert set(proposals_dir.glob("*.md")) == files_before
+
+    # 同时直测底层 skill_store.save_proposal(..., verify_baseline=True) 抛冲突且清理临时文件
+    monkeypatch.setattr(skill_store, "parse_skill_blocks", orig_parse)
+    stale_conn = db.connect(cfg.db_path)
+    try:
+        with pytest.raises(ConflictError):
+            skill_store.save_proposal(
+                stale_conn,
+                cfg,
+                prof,
+                SkillPatchProposal(
+                    profile_key="kaobian",
+                    kind="diff",
+                    base_version_id=v1,
+                    sample_count=0,
+                    obs_watermark=0,
+                    summary="底层直调旧基线冲突校验",
+                    bundle=SkillBundle(
+                        skill_md=_valid_skill_md("kaobian", extra="stale"),
+                        references={},
+                    ),
+                ),
+                verify_baseline=True,
+                check_obs_watermark=True,
+            )
+    finally:
+        stale_conn.close()
+    assert set(proposals_dir.glob("*.md")) == files_before

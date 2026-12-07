@@ -288,32 +288,79 @@ def connect(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _validate_existing_schema(conn: sqlite3.Connection) -> None:
+    current = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if current < SCHEMA_VERSION:
+        raise SchemaMismatch(
+            f"库的结构版本是 {current}，低于当前代码要求的 {SCHEMA_VERSION}。"
+            "请先在终端运行一次 cuecraft status 完成升级。"
+        )
+    if current > SCHEMA_VERSION:
+        raise SchemaMismatch(
+            f"库的结构版本是 {current}，比代码认识的 {SCHEMA_VERSION} 新。请更新代码。"
+        )
+
+
+def _has_unmerged_wal(resolved_db: Path) -> bool:
+    wal_path = Path(f"{resolved_db}-wal")
+    try:
+        return wal_path.is_file() and wal_path.stat().st_size > 0
+    except OSError:
+        return True
+
+
 def connect_existing(db_path: Path, *, readonly: bool = True) -> sqlite3.Connection:
     """打开已初始化的现有 SQLite 库（绝不新建目录/空库，绝不执行静默迁移）。
 
-    注意：对 WAL 库使用 mode=rw 配合 PRAGMA query_only=ON，避免 checkpoint 清理
-    -wal/-shm 后在部分 SQLite 构建下以 mode=ro 报 unable to open database file。
+    只读连接强制使用 SQLite 原生 mode=ro + PRAGMA query_only=ON，避免关闭读写连接时
+    触发 WAL checkpoint 改写主库字节。仅当 mode=ro 因缺少 sidecar 或只读目录失败且确认
+    不存在未合并 WAL（无 -wal 或 0 字节）时，才回退到 mode=ro&immutable=1。
     """
     if not db_path.is_file():
         raise FileNotFoundError("数据库还没初始化，在终端运行 cuecraft init。")
-    uri = f"{db_path.resolve().as_uri()}?mode=rw"
-    conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+    resolved = db_path.resolve()
+    base_uri = resolved.as_uri()
+
+    if readonly:
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(f"{base_uri}?mode=ro", uri=True, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA query_only=ON")
+            _validate_existing_schema(conn)
+            return conn
+        except sqlite3.OperationalError:
+            if conn is not None:
+                conn.close()
+                conn = None
+            if _has_unmerged_wal(resolved):
+                raise
+            # 确认无未合并 WAL 后再以 immutable 只读打开，兼容无 sidecar 的 SQLite 与只读目录
+            conn = sqlite3.connect(
+                f"{base_uri}?mode=ro&immutable=1", uri=True, isolation_level=None
+            )
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA foreign_keys=ON")
+                conn.execute("PRAGMA query_only=ON")
+                _validate_existing_schema(conn)
+                return conn
+            except BaseException:
+                conn.close()
+                raise
+        except BaseException:
+            if conn is not None:
+                conn.close()
+            raise
+
+    conn = sqlite3.connect(f"{base_uri}?mode=rw", uri=True, isolation_level=None)
     try:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=5000")
         conn.execute("PRAGMA foreign_keys=ON")
-        if readonly:
-            conn.execute("PRAGMA query_only=ON")
-        current = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        if current < SCHEMA_VERSION:
-            raise SchemaMismatch(
-                f"库的结构版本是 {current}，低于当前代码要求的 {SCHEMA_VERSION}。"
-                "请先在终端运行一次 cuecraft status 完成升级。"
-            )
-        if current > SCHEMA_VERSION:
-            raise SchemaMismatch(
-                f"库的结构版本是 {current}，比代码认识的 {SCHEMA_VERSION} 新。请更新代码。"
-            )
+        _validate_existing_schema(conn)
     except BaseException:
         conn.close()
         raise

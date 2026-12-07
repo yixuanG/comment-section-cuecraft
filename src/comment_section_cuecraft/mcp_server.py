@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import copy
 import hashlib
 import io
 import json
@@ -30,12 +31,14 @@ import struct
 import sys
 import time
 import uuid
+import zlib
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
-from . import __version__, config, db, workbench_ops
+from . import __version__, config, db, skill_store, workbench_ops
 from .config import Config, ConfigError
 from .errors import ConflictError, CuecraftError, LLMOutputError
 from .models import (
@@ -45,6 +48,7 @@ from .models import (
     SAFE_NOTE_ID_RE,
     VISIBILITY_RESULTS,
     KeywordProfile,
+    PostView,
     SkillBundle,
     SkillPatchProposal,
 )
@@ -77,10 +81,38 @@ _SAFE_REF_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.md$")
 _BLOCK_HEADER_GUARD_RE = re.compile(r"^===\s*(?:SUMMARY|FILE:)", re.M)
 _SKILL_RESOURCE_URI_RE = re.compile(r"^cuecraft://skills/([a-z0-9][a-z0-9-]{0,63})/SKILL\.md$")
 _SAFE_CLI_PATH_RE = re.compile(r"^[A-Za-z0-9_./~:-]+$")
-_URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>\"')\]）】，。！？、；,;]+", re.I)
-_XSEC_OUTBOUND_RE = re.compile(
-    r"(?:[?&])?xsec(?:_|%5f)(?:token|source)\s*(?:[=:]|%3d|%3a)\s*['\"]?[A-Za-z0-9%_\-+/=]+['\"]?",
+_URL_IN_TEXT_RE = re.compile(
+    r"https?://[^\s<>\"')\]）】，。！？、；,;]+"
+    r"|(?<![A-Za-z0-9_:/])//(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}[^\s<>\"')\]）】，。！？、；,;]*",
     re.I,
+)
+_XSEC_KEY_PATTERN = (
+    r"(?:x|%78)(?:s|%73)(?:e|%65)(?:c|%63)(?:_|%5f)?"
+    r"(?:"
+    r"(?:t|%74)(?:o|%6f)(?:k|%6b)(?:e|%65)(?:n|%6e)"
+    r"|"
+    r"(?:s|%73)(?:o|%6f)(?:u|%75)(?:r|%72)(?:c|%63)(?:e|%65)"
+    r")"
+)
+_XSEC_OUTBOUND_RE = re.compile(
+    rf"(?:[?&])?{_XSEC_KEY_PATTERN}\s*(?:[=:]|%3d|%3a)\s*['\"]?[A-Za-z0-9%_\-+/=]+['\"]?",
+    re.I,
+)
+_MACOS_SYSTEM_ALIASES: tuple[tuple[str, str], ...] = (
+    ("/private/var", "/var"),
+    ("/private/tmp", "/tmp"),
+    ("/private/etc", "/etc"),
+)
+_PATH_BOUNDARY_CHARS = (
+    r"""/\\\s'"`“”‘’「」『』()\[\]{}<>（）【】《》〈〉,;:!?|&=+，。；：！？、—…"""
+)
+_PATH_RIGHT_BOUNDARY = (
+    rf"(?=$|[{_PATH_BOUNDARY_CHARS}]|\.(?=$|[{_PATH_BOUNDARY_CHARS}]))"
+)
+_RAW_ABS_PATH_FALLBACK_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])"
+    r"/(?:private/(?:var|tmp|etc)|var|tmp|etc|Users|home|opt|Volumes)"
+    r"(?:/[^\s'\"`()\[\]{}<>（）【】，。；：！？]+)*"
 )
 
 _SENSITIVE_KEYS = frozenset(
@@ -141,12 +173,47 @@ DRAFT_REDLINE_ERROR = (
     "MCP 不关联 AI 草稿；observe 阶段禁止展示草稿；assist 阶段请在工作台关联"
 )
 
-
-def _distill_mod() -> Any:
-    """按需延迟加载 distill，保证导入 mcp_server 时零传递加载任何无关模块。"""
-    from . import distill
-
-    return distill
+_PROTECTED_BUDGET_KEYS = frozenset(
+    {
+        "version_id",
+        "parent_version_id",
+        "apply_command",
+        "workbench_command",
+        "config_path",
+        "ready",
+        "mode",
+        "obs_id",
+        "delivery_id",
+        "check_id",
+        "status",
+        "counts",
+        "next_offset",
+        "next_before_obs_id",
+        "obs_watermark",
+        "profile_key",
+        "slug",
+        "platform",
+        "note_id",
+        "idx",
+        "mime",
+        "bytes",
+        "width",
+        "height",
+        "error",
+        "kind",
+        "integrity_ok",
+        "has_applied_skill",
+        "has_cached_image",
+        "ocr_status",
+        "content_sha256",
+        "sample_count",
+        "profiles_total",
+        "profiles_truncated",
+        "ocr_text_truncated",
+        "body_truncated",
+        "social_listening_enabled",
+    }
+)
 
 
 class _ToolCallError(Exception):
@@ -772,22 +839,86 @@ def _convert_row_timestamps(row: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _is_abs_like_path(raw: str) -> bool:
+    if raw.startswith("/"):
+        return len(raw) > 1
+    return len(raw) >= 3 and raw[1] == ":" and raw[2] in ("/", "\\")
+
+
+def _expand_macos_path_aliases(raw: str) -> list[str]:
+    cleaned = raw.rstrip("/\\")
+    if not _is_abs_like_path(cleaned):
+        return []
+    out = [cleaned]
+    for priv_prefix, short_prefix in _MACOS_SYSTEM_ALIASES:
+        if cleaned == priv_prefix or cleaned.startswith(f"{priv_prefix}/"):
+            alt = short_prefix + cleaned[len(priv_prefix) :]
+            if _is_abs_like_path(alt) and alt not in out:
+                out.append(alt)
+        elif cleaned == short_prefix or cleaned.startswith(f"{short_prefix}/"):
+            alt = priv_prefix + cleaned[len(short_prefix) :]
+            if _is_abs_like_path(alt) and alt not in out:
+                out.append(alt)
+    return out
+
+
+def _collect_path_variants(path_or_str: Path | str, *, resolve_fs: bool = True) -> list[str]:
+    if isinstance(path_or_str, str):
+        s = path_or_str.strip()
+        if not s:
+            return []
+        p = Path(s)
+        seeds = [s, str(p), p.as_posix()]
+    else:
+        p = path_or_str
+        seeds = [str(p), p.as_posix()]
+
+    with contextlib.suppress(RuntimeError, OSError):
+        exp = p.expanduser()
+        seeds.extend([str(exp), exp.as_posix()])
+        if resolve_fs:
+            rp = exp.resolve()
+            seeds.extend([str(rp), rp.as_posix()])
+
+    variants: list[str] = []
+    seen: set[str] = set()
+    for seed in seeds:
+        for alias in _expand_macos_path_aliases(seed):
+            if alias not in seen:
+                seen.add(alias)
+                variants.append(alias)
+    return variants
+
+
+def _compile_path_replacer(
+    mapping: dict[str, str],
+) -> tuple[re.Pattern[str] | None, dict[str, str]]:
+    if not mapping:
+        return None, {}
+    ordered = sorted(mapping, key=len, reverse=True)
+    joined = "|".join(re.escape(k) for k in ordered)
+    pattern = re.compile(rf"(?<![A-Za-z0-9_.-])(?:{joined}){_PATH_RIGHT_BOUNDARY}")
+    return pattern, dict(mapping)
+
+
 def _tilde_path(path: Path) -> str:
     expanded = path.expanduser()
-    homes: list[Path] = []
+    home_variants: list[Path] = []
     with contextlib.suppress(RuntimeError, OSError):
-        h = Path.home()
-        homes.append(h)
-        hr = h.resolve()
-        if hr not in homes:
-            homes.append(hr)
-    for home in homes:
-        with contextlib.suppress(ValueError):
-            rel = expanded.relative_to(home)
-            return "~" if str(rel) == "." else f"~/{rel.as_posix()}"
-        with contextlib.suppress(OSError, ValueError):
-            rel = expanded.resolve().relative_to(home)
-            return "~" if str(rel) == "." else f"~/{rel.as_posix()}"
+        for hv in sorted(_collect_path_variants(Path.home()), key=len, reverse=True):
+            hp = Path(hv)
+            if hp not in home_variants:
+                home_variants.append(hp)
+    cand_paths = [expanded]
+    for pv in _collect_path_variants(expanded):
+        pp = Path(pv)
+        if pp not in cand_paths:
+            cand_paths.append(pp)
+    for cand in cand_paths:
+        for home in home_variants:
+            with contextlib.suppress(ValueError):
+                rel = cand.relative_to(home)
+                return "~" if str(rel) == "." else f"~/{rel.as_posix()}"
     return expanded.as_posix()
 
 
@@ -822,62 +953,169 @@ def _build_apply_command(cfg_path: Path, slug: str, version_id: int) -> str:
 
 
 def _is_xsec_query_key(key: str) -> bool:
-    low = key.strip().lower()
+    cur = key.strip()
+    for _ in range(3):
+        if "%" not in cur:
+            break
+        nxt = unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    low = cur.strip().lower()
     return low in ("xsec_token", "xsec_source", "xsectoken", "xsecsource") or low.startswith(
         "xsec_"
     )
 
 
 def _scrub_url_tokens(raw_url: str) -> str:
-    cleaned = workbench_ops.sanitize_public_url(raw_url)
-    sp = urlsplit(cleaned)
-    if sp.query:
-        pairs = [
-            (k, v)
-            for k, v in parse_qsl(sp.query, keep_blank_values=True)
-            if not _is_xsec_query_key(k)
-        ]
-        cleaned = urlunsplit((sp.scheme, sp.netloc, sp.path, urlencode(pairs), sp.fragment))
+    candidate = raw_url.strip()
+    if not candidate:
+        return raw_url
+    cand_low = candidate.lower()
+    if cand_low.startswith(("http://", "https://")) or candidate.startswith("//"):
+        sp = urlsplit(candidate)
+        new_query = sp.query
+        if sp.query:
+            pairs = [
+                (k, v)
+                for k, v in parse_qsl(sp.query, keep_blank_values=True)
+                if not _is_xsec_query_key(k)
+            ]
+            new_query = urlencode(pairs)
+        cleaned = urlunsplit((sp.scheme, sp.netloc, sp.path, new_query, ""))
+    else:
+        cleaned = workbench_ops.sanitize_public_url(candidate)
     return _XSEC_OUTBOUND_RE.sub("[已脱敏参数]", cleaned)
 
 
-def _path_replacements_for_cfg(cfg: Config | None) -> list[tuple[str, str]]:
-    pairs: list[tuple[str, str]] = []
-    if cfg is not None:
-        candidates: list[tuple[Path, str]] = [
-            (cfg.skill_history_dir, "<skill_history>"),
-            (cfg.skills_dir, "<skills_dir>"),
-        ]
-        for prof in cfg.profiles.values():
-            candidates.append((cfg.skill_dir_for(prof), "<skills_dir>"))
-        candidates.append((cfg.data_dir, "<data_dir>"))
+class _SanitizeContext:
+    """单次工具或资源响应复用的轻量预编译脱敏上下文。"""
 
-        seen: set[str] = set()
-        for p, placeholder in candidates:
-            variants = [str(p), p.as_posix()]
+    __slots__ = (
+        "_full_path_map",
+        "_full_path_re",
+        "_home_path_map",
+        "_home_path_re",
+        "_secrets",
+    )
+
+    def __init__(
+        self,
+        cfg: Config | None = None,
+        *,
+        config_path: Path | None = None,
+        extra_paths: Sequence[tuple[Path | str, str]] = (),
+    ) -> None:
+        secrets: list[str] = []
+        full_map: dict[str, str] = {}
+        home_map: dict[str, str] = {}
+
+        if cfg is not None:
+            for secret_val in (cfg.llm.api_key, cfg.llm.resolved_api_key()):
+                if secret_val:
+                    cleaned_secret = secret_val.strip()
+                    if len(cleaned_secret) >= 4 and cleaned_secret not in secrets:
+                        secrets.append(cleaned_secret)
+
+            for v in _collect_path_variants(cfg.skill_history_dir):
+                full_map.setdefault(v, "<skill_history>")
+
+            skills_root_variants = _collect_path_variants(cfg.skills_dir)
+            for v in skills_root_variants:
+                full_map.setdefault(v, "<skills_dir>")
+
+            skills_dir_exists = False
             with contextlib.suppress(OSError):
-                rp = p.resolve()
-                variants.extend([str(rp), rp.as_posix()])
-            for v in variants:
-                v_clean = v.rstrip("/")
-                if len(v_clean) > 1 and v_clean not in seen:
-                    seen.add(v_clean)
-                    pairs.append((v_clean, placeholder))
+                skills_dir_exists = cfg.skills_dir.exists()
 
-    # 按路径长度从长到短替换，确保 data_dir/skill_history 先于 data_dir 命中
-    pairs.sort(key=lambda item: len(item[0]), reverse=True)
-    return pairs
+            for prof in cfg.profiles.values():
+                if prof.skill_dir:
+                    for v in _collect_path_variants(cfg.skill_dir_for(prof)):
+                        full_map.setdefault(v, "<skills_dir>")
+                else:
+                    for base_v in skills_root_variants:
+                        full_map.setdefault(f"{base_v}/{prof.slug}", "<skills_dir>")
+                    if skills_dir_exists:
+                        sub_p = cfg.skills_dir / prof.slug
+                        with contextlib.suppress(OSError):
+                            if sub_p.is_symlink():
+                                for v in _collect_path_variants(sub_p):
+                                    full_map.setdefault(v, "<skills_dir>")
 
+            for v in _collect_path_variants(cfg.data_dir):
+                full_map.setdefault(v, "<data_dir>")
 
-def _home_replacements() -> list[str]:
-    out: list[str] = []
-    with contextlib.suppress(RuntimeError, OSError):
-        for h in (Path.home(), Path.home().resolve()):
-            for v in (str(h).rstrip("/"), h.as_posix().rstrip("/")):
-                if len(v) > 1 and v not in out:
-                    out.append(v)
-    out.sort(key=len, reverse=True)
-    return out
+            if cfg.social_listening.db_path:
+                for v in _collect_path_variants(cfg.social_listening.db_path):
+                    full_map.setdefault(v, "<social_listening_db>")
+
+        if config_path is not None:
+            for v in _collect_path_variants(config_path):
+                full_map.setdefault(v, "<config_path>")
+
+        for extra_p, placeholder in extra_paths:
+            for v in _collect_path_variants(extra_p):
+                full_map.setdefault(v, placeholder)
+
+        with contextlib.suppress(RuntimeError, OSError):
+            for hv in _collect_path_variants(Path.home()):
+                home_map.setdefault(hv, "~")
+                full_map.setdefault(hv, "~")
+
+        self._secrets: tuple[str, ...] = tuple(secrets)
+        self._full_path_re, self._full_path_map = _compile_path_replacer(full_map)
+        self._home_path_re, self._home_path_map = _compile_path_replacer(home_map)
+
+    def sanitize_str(
+        self,
+        text: str,
+        *,
+        is_url_field: bool = False,
+        allow_config_path: bool = False,
+    ) -> str:
+        if not text:
+            return text
+        s = _scrub_url_tokens(text) if is_url_field else text
+        s_low = s.lower()
+        if "http://" in s_low or "https://" in s_low or "//" in s:
+            s = _URL_IN_TEXT_RE.sub(lambda m: _scrub_url_tokens(m.group(0)), s)
+            s_low = s.lower()
+        if "xsec" in s_low or "%" in s:
+            s = _XSEC_OUTBOUND_RE.sub("[已脱敏参数]", s)
+        for secret_val in self._secrets:
+            if secret_val in s:
+                s = s.replace(secret_val, "[已脱敏密钥]")
+        if "/" in s or "\\" in s:
+            if allow_config_path:
+                if self._home_path_re is not None:
+                    s = self._home_path_re.sub(
+                        lambda m: self._home_path_map[m.group(0)], s
+                    )
+            elif self._full_path_re is not None:
+                s = self._full_path_re.sub(
+                    lambda m: self._full_path_map[m.group(0)], s
+                )
+        return s
+
+    def sanitize_obj(self, obj: Any, *, _parent_key: str = "") -> Any:
+        if isinstance(obj, dict):
+            cleaned: dict[str, Any] = {}
+            for k, v in obj.items():
+                ks = str(k)
+                if ks.strip().lower() in _SENSITIVE_KEYS:
+                    continue
+                cleaned[ks] = self.sanitize_obj(v, _parent_key=ks)
+            return cleaned
+        if isinstance(obj, (list, tuple)):
+            return [self.sanitize_obj(item, _parent_key=_parent_key) for item in obj]
+        if isinstance(obj, str):
+            key_low = _parent_key.strip().lower()
+            return self.sanitize_str(
+                obj,
+                is_url_field=(key_low == "url"),
+                allow_config_path=(key_low in _CONFIG_PATH_PASSTHROUGH_KEYS),
+            )
+        return obj
 
 
 def _sanitize_string_value(
@@ -886,38 +1124,15 @@ def _sanitize_string_value(
     *,
     is_url_field: bool = False,
     allow_config_path: bool = False,
+    ctx: _SanitizeContext | None = None,
+    config_path: Path | None = None,
 ) -> str:
-    if not text:
-        return text
-    s = _scrub_url_tokens(text) if is_url_field else text
-    if "http://" in s or "https://" in s or "HTTP://" in s or "HTTPS://" in s:
-        s = _URL_IN_TEXT_RE.sub(lambda m: _scrub_url_tokens(m.group(0)), s)
-    s = _XSEC_OUTBOUND_RE.sub("[已脱敏参数]", s)
-
-    if cfg is not None:
-        for secret_val in (cfg.llm.api_key, cfg.llm.resolved_api_key()):
-            if secret_val and len(secret_val.strip()) >= 4:
-                s = s.replace(secret_val.strip(), "[已脱敏密钥]")
-        if cfg.social_listening.db_path:
-            for dbp in (
-                cfg.social_listening.db_path,
-                Path(cfg.social_listening.db_path).as_posix(),
-            ):
-                if len(dbp) > 1:
-                    s = s.replace(dbp, "<social_listening_db>")
-
-    if not allow_config_path:
-        for raw_path, placeholder in _path_replacements_for_cfg(cfg):
-            if raw_path in s:
-                s = s.replace(raw_path, placeholder)
-        for home_str in _home_replacements():
-            if home_str in s:
-                s = s.replace(home_str, "~")
-    else:
-        for home_str in _home_replacements():
-            if home_str in s:
-                s = s.replace(home_str, "~")
-    return s
+    active_ctx = ctx if ctx is not None else _SanitizeContext(cfg, config_path=config_path)
+    return active_ctx.sanitize_str(
+        text,
+        is_url_field=is_url_field,
+        allow_config_path=allow_config_path,
+    )
 
 
 def _sanitize_outbound(
@@ -925,32 +1140,23 @@ def _sanitize_outbound(
     cfg: Config | None = None,
     *,
     _parent_key: str = "",
+    ctx: _SanitizeContext | None = None,
+    config_path: Path | None = None,
 ) -> Any:
     """递归过滤所有对外返回对象：剥离敏感键、清洗链接凭证并屏蔽本机目录绝对路径。"""
-    if isinstance(obj, dict):
-        cleaned: dict[str, Any] = {}
-        for k, v in obj.items():
-            ks = str(k)
-            k_low = ks.strip().lower()
-            if k_low in _SENSITIVE_KEYS:
-                continue
-            cleaned[ks] = _sanitize_outbound(v, cfg, _parent_key=ks)
-        return cleaned
-    if isinstance(obj, (list, tuple)):
-        return [_sanitize_outbound(item, cfg, _parent_key=_parent_key) for item in obj]
-    if isinstance(obj, str):
-        key_low = _parent_key.strip().lower()
-        return _sanitize_string_value(
-            obj,
-            cfg,
-            is_url_field=(key_low == "url"),
-            allow_config_path=(key_low in _CONFIG_PATH_PASSTHROUGH_KEYS),
-        )
-    return obj
+    active_ctx = ctx if ctx is not None else _SanitizeContext(cfg, config_path=config_path)
+    return active_ctx.sanitize_obj(obj, _parent_key=_parent_key)
 
 
-def _sanitize_error_message(message: str, cfg: Config | None = None) -> str:
-    cleaned = _sanitize_string_value(str(message or "").strip(), cfg, allow_config_path=False)
+def _sanitize_error_message(
+    message: str,
+    cfg: Config | None = None,
+    *,
+    ctx: _SanitizeContext | None = None,
+    config_path: Path | None = None,
+) -> str:
+    active_ctx = ctx if ctx is not None else _SanitizeContext(cfg, config_path=config_path)
+    cleaned = active_ctx.sanitize_str(str(message or "").strip(), allow_config_path=False)
     if not cleaned:
         cleaned = "请求处理失败"
     if len(cleaned) > 500:
@@ -961,7 +1167,7 @@ def _sanitize_error_message(message: str, cfg: Config | None = None) -> str:
 def _detect_image_magic_mime(data: bytes) -> str | None:
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         return "image/png"
-    if data.startswith(b"\xff\xd8\xff"):
+    if data.startswith(b"\xff\xd8"):
         return "image/jpeg"
     if data.startswith((b"GIF87a", b"GIF89a")):
         return "image/gif"
@@ -970,118 +1176,359 @@ def _detect_image_magic_mime(data: bytes) -> str | None:
     return None
 
 
-def _parse_image_dimensions(data: bytes, mime: str) -> tuple[int, int] | None:
-    """纯标准库解析 PNG / GIF / WEBP (VP8/VP8L/VP8X) / JPEG (SOF0..SOF15) 宽高像素。"""
-    if mime == "image/png":
-        if len(data) < 24 or not data.startswith(b"\x89PNG\r\n\x1a\n"):
-            return None
-        ihdr_len = struct.unpack(">I", data[8:12])[0]
-        if ihdr_len < 13 or data[12:16] != b"IHDR":
-            return None
-        width, height = struct.unpack(">II", data[16:24])
-        if width <= 0 or height <= 0:
-            return None
-        return int(width), int(height)
-
-    if mime == "image/gif":
-        if len(data) < 10 or not data.startswith((b"GIF87a", b"GIF89a")):
-            return None
-        width, height = struct.unpack("<HH", data[6:10])
-        if width <= 0 or height <= 0:
-            return None
-        return int(width), int(height)
-
-    if mime == "image/webp":
-        if len(data) < 16 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
-            return None
-        pos = 12
-        while pos + 8 <= len(data):
-            fourcc = data[pos : pos + 4]
-            chunk_size = struct.unpack("<I", data[pos + 4 : pos + 8])[0]
-            payload_start = pos + 8
-            if payload_start + chunk_size > len(data):
-                return None
-            if fourcc == b"VP8X":
-                if chunk_size < 10:
-                    return None
-                p = payload_start
-                width = (data[p + 4] | (data[p + 5] << 8) | (data[p + 6] << 16)) + 1
-                height = (data[p + 7] | (data[p + 8] << 8) | (data[p + 9] << 16)) + 1
-                return (width, height) if (width > 0 and height > 0) else None
-            if fourcc == b"VP8 ":
-                if chunk_size < 10:
-                    return None
-                p = payload_start
-                if (data[p] & 0x01) != 0 or data[p + 3 : p + 6] != b"\x9d\x01\x2a":
-                    return None
-                raw_w, raw_h = struct.unpack("<HH", data[p + 6 : p + 10])
-                width = raw_w & 0x3FFF
-                height = raw_h & 0x3FFF
-                return (width, height) if (width > 0 and height > 0) else None
-            if fourcc == b"VP8L":
-                if chunk_size < 5:
-                    return None
-                p = payload_start
-                if data[p] != 0x2F:
-                    return None
-                bits = struct.unpack("<I", data[p + 1 : p + 5])[0]
-                width = (bits & 0x3FFF) + 1
-                height = ((bits >> 14) & 0x3FFF) + 1
-                return (width, height) if (width > 0 and height > 0) else None
-            pos = payload_start + chunk_size + (chunk_size & 1)
+def _validate_png_container(data: bytes) -> tuple[int, int] | None:
+    if len(data) < 33 or not data.startswith(b"\x89PNG\r\n\x1a\n"):
         return None
+    pos = 8
+    chunk_idx = 0
+    width = 0
+    height = 0
+    has_idat = False
+    saw_iend = False
 
-    if mime == "image/jpeg":
-        if len(data) < 4 or data[:2] != b"\xff\xd8":
+    while pos < len(data):
+        if saw_iend or pos + 12 > len(data):
             return None
-        i = 2
-        sof_markers = frozenset(
-            {
-                0xC0,
-                0xC1,
-                0xC2,
-                0xC3,
-                0xC5,
-                0xC6,
-                0xC7,
-                0xC9,
-                0xCA,
-                0xCB,
-                0xCD,
-                0xCE,
-                0xCF,
-            }
-        )
-        while i < len(data):
-            if data[i] != 0xFF:
+        chunk_len = struct.unpack(">I", data[pos : pos + 4])[0]
+        chunk_type = data[pos + 4 : pos + 8]
+        if not all((65 <= b <= 90) or (97 <= b <= 122) for b in chunk_type):
+            return None
+        data_start = pos + 8
+        data_end = data_start + chunk_len
+        if data_end + 4 > len(data):
+            return None
+        chunk_data = data[data_start:data_end]
+        stored_crc = struct.unpack(">I", data[data_end : data_end + 4])[0]
+        calc_crc = zlib.crc32(chunk_type + chunk_data) & 0xFFFFFFFF
+        if calc_crc != stored_crc:
+            return None
+
+        if chunk_idx == 0:
+            if chunk_type != b"IHDR" or chunk_len != 13:
                 return None
-            while i < len(data) and data[i] == 0xFF:
-                i += 1
-            if i >= len(data):
+            width, height = struct.unpack(">II", chunk_data[:8])
+            if width <= 0 or height <= 0:
                 return None
-            marker = data[i]
+        else:
+            if chunk_type == b"IHDR":
+                return None
+            if chunk_type == b"IDAT" and chunk_len > 0:
+                has_idat = True
+            elif chunk_type == b"IEND":
+                if chunk_len != 0:
+                    return None
+                saw_iend = True
+
+        pos = data_end + 4
+        chunk_idx += 1
+
+    if not (saw_iend and has_idat and pos == len(data) and width > 0 and height > 0):
+        return None
+    return int(width), int(height)
+
+
+def _validate_jpeg_container(data: bytes) -> tuple[int, int] | None:
+    if len(data) < 4 or data[:2] != b"\xff\xd8":
+        return None
+    sof_markers = frozenset(
+        {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+    )
+    i = 2
+    width = 0
+    height = 0
+    saw_sof = False
+    saw_sos = False
+    saw_eoi = False
+
+    while i < len(data):
+        if data[i] != 0xFF:
+            return None
+        while i < len(data) and data[i] == 0xFF:
             i += 1
-            if marker == 0x00:
+        if i >= len(data):
+            return None
+        marker = data[i]
+        i += 1
+
+        if marker in (0x00, 0xD8):
+            return None
+        if marker == 0x01 or (0xD0 <= marker <= 0xD7):
+            continue
+        if marker == 0xD9:
+            if not (saw_sof and saw_sos) or i != len(data):
                 return None
-            if marker in (0xD8, 0x01) or (0xD0 <= marker <= 0xD7):
-                continue
-            if marker in (0xD9, 0xDA):
+            saw_eoi = True
+            break
+
+        if i + 2 > len(data):
+            return None
+        seg_len = struct.unpack(">H", data[i : i + 2])[0]
+        if seg_len < 2 or i + seg_len > len(data):
+            return None
+
+        if marker in sof_markers:
+            if seg_len < 7:
                 return None
-            if i + 2 > len(data):
+            height, width = struct.unpack(">HH", data[i + 3 : i + 7])
+            if width <= 0 or height <= 0:
                 return None
-            seg_len = struct.unpack(">H", data[i : i + 2])[0]
-            if seg_len < 2 or i + seg_len > len(data):
-                return None
-            if marker in sof_markers:
-                if seg_len < 7:
-                    return None
-                height, width = struct.unpack(">HH", data[i + 3 : i + 7])
-                if width <= 0 or height <= 0:
-                    return None
-                return int(width), int(height)
+            saw_sof = True
             i += seg_len
+            continue
+
+        if marker == 0xDA:
+            if not saw_sof:
+                return None
+            i += seg_len
+            saw_sos = True
+            # 扫描熵编码段：正确跳过 \xff\x00 字节填充与 \xff\xd0..\xff\xd7 RST 标记直至下一真标记
+            found_next_marker = False
+            while i < len(data):
+                nxt = data.find(0xFF, i)
+                if nxt == -1:
+                    return None
+                j = nxt + 1
+                while j < len(data) and data[j] == 0xFF:
+                    j += 1
+                if j >= len(data):
+                    return None
+                esc = data[j]
+                if esc == 0x00 or (0xD0 <= esc <= 0xD7):
+                    i = j + 1
+                    continue
+                i = j - 1
+                found_next_marker = True
+                break
+            if not found_next_marker:
+                return None
+            continue
+
+        i += seg_len
+
+    if not (saw_sof and saw_sos and saw_eoi and width > 0 and height > 0):
+        return None
+    return int(width), int(height)
+
+
+def _skip_gif_subblocks(data: bytes, pos: int, *, require_non_empty: bool = False) -> int | None:
+    saw_non_empty = False
+    while True:
+        if pos >= len(data):
+            return None
+        sub_len = data[pos]
+        pos += 1
+        if sub_len == 0:
+            if require_non_empty and not saw_non_empty:
+                return None
+            return pos
+        if pos + sub_len > len(data):
+            return None
+        saw_non_empty = True
+        pos += sub_len
+
+
+def _validate_gif_container(data: bytes) -> tuple[int, int] | None:
+    if len(data) < 14 or not data.startswith((b"GIF87a", b"GIF89a")):
+        return None
+    width, height, packed = struct.unpack("<HHB", data[6:11])
+    if width <= 0 or height <= 0:
+        return None
+    pos = 13
+    if packed & 0x80:
+        gct_bytes = 3 * (1 << ((packed & 0x07) + 1))
+        if pos + gct_bytes > len(data):
+            return None
+        pos += gct_bytes
+
+    frame_count = 0
+    saw_trailer = False
+    while pos < len(data):
+        introducer = data[pos]
+        pos += 1
+        if introducer == 0x3B:
+            if pos != len(data):
+                return None
+            saw_trailer = True
+            break
+        if introducer == 0x2C:
+            if pos + 9 > len(data):
+                return None
+            _left, _top, img_w, img_h, img_packed = struct.unpack("<HHHHB", data[pos : pos + 9])
+            if img_w <= 0 or img_h <= 0:
+                return None
+            pos += 9
+            if img_packed & 0x80:
+                lct_bytes = 3 * (1 << ((img_packed & 0x07) + 1))
+                if pos + lct_bytes > len(data):
+                    return None
+                pos += lct_bytes
+            if pos >= len(data):
+                return None
+            lzw_min_code = data[pos]
+            pos += 1
+            if lzw_min_code < 2 or lzw_min_code > 12:
+                return None
+            nxt_pos = _skip_gif_subblocks(data, pos, require_non_empty=True)
+            if nxt_pos is None:
+                return None
+            pos = nxt_pos
+            frame_count += 1
+        elif introducer == 0x21:
+            if pos >= len(data):
+                return None
+            pos += 1
+            nxt_pos = _skip_gif_subblocks(data, pos, require_non_empty=False)
+            if nxt_pos is None:
+                return None
+            pos = nxt_pos
+        else:
+            return None
+
+    if not (saw_trailer and frame_count >= 1):
+        return None
+    return int(width), int(height)
+
+
+def _parse_webp_vp8_payload(chunk_data: bytes) -> tuple[int, int] | None:
+    if len(chunk_data) < 10:
+        return None
+    tag = chunk_data[0] | (chunk_data[1] << 8) | (chunk_data[2] << 16)
+    if (tag & 0x01) != 0 or chunk_data[3:6] != b"\x9d\x01\x2a":
+        return None
+    first_part_size = tag >> 5
+    if 10 + first_part_size > len(chunk_data):
+        return None
+    raw_w, raw_h = struct.unpack("<HH", chunk_data[6:10])
+    width = raw_w & 0x3FFF
+    height = raw_h & 0x3FFF
+    return (int(width), int(height)) if (width > 0 and height > 0) else None
+
+
+def _parse_webp_vp8l_payload(chunk_data: bytes) -> tuple[int, int] | None:
+    if len(chunk_data) < 5 or chunk_data[0] != 0x2F:
+        return None
+    bits = struct.unpack("<I", chunk_data[1:5])[0]
+    if (bits >> 29) != 0:
+        return None
+    width = (bits & 0x3FFF) + 1
+    height = ((bits >> 14) & 0x3FFF) + 1
+    return (int(width), int(height)) if (width > 0 and height > 0) else None
+
+
+def _validate_webp_anmf_payload(chunk_data: bytes) -> bool:
+    if len(chunk_data) < 24:
+        return False
+    fw = (chunk_data[6] | (chunk_data[7] << 8) | (chunk_data[8] << 16)) + 1
+    fh = (chunk_data[9] | (chunk_data[10] << 8) | (chunk_data[11] << 16)) + 1
+    if fw <= 0 or fh <= 0:
+        return False
+    sub_pos = 16
+    has_sub_image = False
+    while sub_pos < len(chunk_data):
+        if sub_pos + 8 > len(chunk_data):
+            return False
+        sub_cc = chunk_data[sub_pos : sub_pos + 4]
+        sub_sz = struct.unpack("<I", chunk_data[sub_pos + 4 : sub_pos + 8])[0]
+        sub_start = sub_pos + 8
+        sub_end = sub_start + sub_sz
+        sub_padded = sub_end + (sub_sz & 1)
+        if sub_end > len(chunk_data) or sub_padded > len(chunk_data):
+            return False
+        sub_payload = chunk_data[sub_start:sub_end]
+        if sub_cc == b"VP8 ":
+            if _parse_webp_vp8_payload(sub_payload) is None:
+                return False
+            has_sub_image = True
+        elif sub_cc == b"VP8L":
+            if _parse_webp_vp8l_payload(sub_payload) is None:
+                return False
+            has_sub_image = True
+        sub_pos = sub_padded
+    return sub_pos == len(chunk_data) and has_sub_image
+
+
+def _validate_webp_container(data: bytes) -> tuple[int, int] | None:
+    if len(data) < 20 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        return None
+    riff_size = struct.unpack("<I", data[4:8])[0]
+    if riff_size < 12:
+        return None
+    expected_end = riff_size + 8
+    if len(data) < expected_end or len(data) > expected_end + (riff_size & 1):
         return None
 
+    pos = 12
+    chunk_idx = 0
+    primary_dims: tuple[int, int] | None = None
+    has_image_frame = False
+
+    while pos < expected_end:
+        if pos + 8 > expected_end:
+            return None
+        fourcc = data[pos : pos + 4]
+        chunk_size = struct.unpack("<I", data[pos + 4 : pos + 8])[0]
+        payload_start = pos + 8
+        payload_end = payload_start + chunk_size
+        padded_end = payload_end + (chunk_size & 1)
+        if payload_end > expected_end or padded_end > len(data) or padded_end > expected_end:
+            return None
+        chunk_data = data[payload_start:payload_end]
+
+        if chunk_idx == 0:
+            if fourcc == b"VP8X":
+                if chunk_size != 10:
+                    return None
+                w = (chunk_data[4] | (chunk_data[5] << 8) | (chunk_data[6] << 16)) + 1
+                h = (chunk_data[7] | (chunk_data[8] << 8) | (chunk_data[9] << 16)) + 1
+                if w <= 0 or h <= 0:
+                    return None
+                primary_dims = (int(w), int(h))
+            elif fourcc == b"VP8 ":
+                dims = _parse_webp_vp8_payload(chunk_data)
+                if dims is None:
+                    return None
+                primary_dims = dims
+                has_image_frame = True
+            elif fourcc == b"VP8L":
+                dims = _parse_webp_vp8l_payload(chunk_data)
+                if dims is None:
+                    return None
+                primary_dims = dims
+                has_image_frame = True
+            else:
+                return None
+        else:
+            if fourcc == b"VP8 ":
+                if _parse_webp_vp8_payload(chunk_data) is None:
+                    return None
+                has_image_frame = True
+            elif fourcc == b"VP8L":
+                if _parse_webp_vp8l_payload(chunk_data) is None:
+                    return None
+                has_image_frame = True
+            elif fourcc == b"ANMF":
+                if not _validate_webp_anmf_payload(chunk_data):
+                    return None
+                has_image_frame = True
+
+        pos = padded_end
+        chunk_idx += 1
+
+    if pos != expected_end or primary_dims is None or not has_image_frame:
+        return None
+    return primary_dims
+
+
+def _parse_image_dimensions(data: bytes, mime: str) -> tuple[int, int] | None:
+    """纯标准库严格校验 PNG / GIF / WEBP / JPEG 容器完整性并提取有效宽高像素。"""
+    if mime == "image/png":
+        return _validate_png_container(data)
+    if mime == "image/gif":
+        return _validate_gif_container(data)
+    if mime == "image/webp":
+        return _validate_webp_container(data)
+    if mime == "image/jpeg":
+        return _validate_jpeg_container(data)
     return None
 
 
@@ -1230,7 +1677,7 @@ def _inspect_active_skill_dir(
     integrity_ok = False
     if not unsafe and recorded_sha and any(rel == "SKILL.md" for rel, _ in readable):
         try:
-            actual_sha = _distill_mod().bundle_sha256(skill_dir)
+            actual_sha = skill_store.bundle_sha256(skill_dir)
             integrity_ok = actual_sha == recorded_sha
         except OSError:
             integrity_ok = False
@@ -1251,10 +1698,11 @@ def _safe_load_skill_bundle_for_diff(skill_dir: Path) -> SkillBundle | None:
     skill_md: str | None = None
     refs: dict[str, str] = {}
     for rel, txt in readable:
+        norm_txt = skill_store.normalize_newlines(txt)
         if rel == "SKILL.md":
-            skill_md = txt
+            skill_md = norm_txt
         else:
-            refs[rel] = txt
+            refs[rel] = norm_txt
     if skill_md is None:
         return None
     return SkillBundle(skill_md=skill_md, references=refs)
@@ -1347,6 +1795,336 @@ def _json_dumps_compact(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
+def _binary_search_str_prefix(
+    orig: str,
+    max_encoded_len: int,
+    *,
+    suffix: str = "",
+) -> str:
+    if max_encoded_len <= 2 or not orig:
+        return ""
+    if len(_json_dumps_compact(orig)) <= max_encoded_len:
+        return orig
+    eff_suffix = (
+        suffix if (suffix and len(_json_dumps_compact(suffix)) <= max_encoded_len) else ""
+    )
+    best = eff_suffix
+    lo = 0
+    hi = len(orig)
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = (orig[:mid] + eff_suffix) if mid < len(orig) else orig
+        if len(_json_dumps_compact(cand)) <= max_encoded_len:
+            best = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
+def _shrink_field_in_obj(
+    obj: dict[str, Any],
+    getter: Callable[[], str],
+    setter: Callable[[str], None],
+    max_chars: int,
+    *,
+    suffix: str = "",
+) -> bool:
+    orig = getter()
+    if not orig:
+        return len(_json_dumps_compact(obj)) <= max_chars
+    setter("")
+    empty_len = len(_json_dumps_compact(obj))
+    if empty_len > max_chars:
+        return False
+    allowed_encoded = max_chars - empty_len + 2
+    setter(_binary_search_str_prefix(orig, allowed_encoded, suffix=suffix))
+    return len(_json_dumps_compact(obj)) <= max_chars
+
+
+def _collect_non_protected_str_slots(
+    node: Any,
+    slots: list[tuple[Any, Any, str]],
+    *,
+    parent_key: str = "",
+) -> None:
+    if isinstance(node, dict):
+        for k, v in node.items():
+            ks = str(k)
+            if ks in _PROTECTED_BUDGET_KEYS:
+                continue
+            if isinstance(v, str) and v:
+                slots.append((node, k, v))
+            elif isinstance(v, (dict, list)):
+                _collect_non_protected_str_slots(v, slots, parent_key=ks)
+    elif isinstance(node, list):
+        if parent_key in _PROTECTED_BUDGET_KEYS:
+            return
+        for idx, item in enumerate(node):
+            if isinstance(item, str) and item:
+                slots.append((node, idx, item))
+            elif isinstance(item, (dict, list)):
+                _collect_non_protected_str_slots(item, slots, parent_key=parent_key)
+
+
+def _collect_non_protected_list_slots(
+    node: Any,
+    lists: list[list[Any]],
+    *,
+    parent_key: str = "",
+) -> None:
+    if isinstance(node, dict):
+        for k, v in node.items():
+            ks = str(k)
+            if ks in _PROTECTED_BUDGET_KEYS:
+                continue
+            if isinstance(v, list) and v:
+                lists.append(v)
+                for item in v:
+                    if isinstance(item, (dict, list)):
+                        _collect_non_protected_list_slots(item, lists, parent_key=ks)
+            elif isinstance(v, dict):
+                _collect_non_protected_list_slots(v, lists, parent_key=ks)
+    elif isinstance(node, list):
+        for item in node:
+            if isinstance(item, (dict, list)):
+                _collect_non_protected_list_slots(item, lists, parent_key=parent_key)
+
+
+def _fit_json_budget(
+    payload: dict[str, Any],
+    max_chars: int = MAX_TEXT_CHARS,
+) -> tuple[dict[str, Any], str]:
+    """按最终 JSON 编码字符数结构化缩减非核心大字段，绝不二次转义 JSON 或丢弃核心业务键。"""
+    text = _json_dumps_compact(payload)
+    if len(text) <= max_chars:
+        return payload, text
+
+    obj: dict[str, Any] = copy.deepcopy(payload)
+
+    # 1. get_status：尾部二分裁减 profiles 并标注 profiles_total / profiles_truncated
+    if "ready" in obj and isinstance(obj.get("profiles"), list):
+        profiles: list[dict[str, Any]] = obj["profiles"]
+        total_profiles = int(obj.get("profiles_total", len(profiles)))
+        if len(profiles) > 1:
+            obj["profiles_total"] = total_profiles
+            obj["profiles_truncated"] = True
+            lo = 1
+            hi = len(profiles) - 1
+            best_k = 0
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                obj["profiles"] = profiles[:mid]
+                if len(_json_dumps_compact(obj)) <= max_chars:
+                    best_k = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            if best_k >= 1:
+                obj["profiles"] = profiles[:best_k]
+                text = _json_dumps_compact(obj)
+                return obj, text
+            obj["profiles"] = [profiles[0]]
+
+        if obj["profiles"] and isinstance(obj["profiles"][0], dict):
+            p0 = obj["profiles"][0]
+            for list_key in ("keywords", "skip_reasons"):
+                arr = p0.get(list_key)
+                if isinstance(arr, list) and len(arr) > 1:
+                    lo = 1
+                    hi = len(arr)
+                    best_n = 1
+                    while lo <= hi:
+                        mid = (lo + hi) // 2
+                        p0[list_key] = arr[:mid]
+                        if len(_json_dumps_compact(obj)) <= max_chars:
+                            best_n = mid
+                            lo = mid + 1
+                        else:
+                            hi = mid - 1
+                    p0[list_key] = arr[:best_n]
+                    if len(_json_dumps_compact(obj)) <= max_chars:
+                        return obj, _json_dumps_compact(obj)
+                if (
+                    isinstance(p0.get(list_key), list)
+                    and p0[list_key]
+                    and isinstance(p0[list_key][0], str)
+                ):
+                    if _shrink_field_in_obj(
+                        obj,
+                        lambda lk=list_key: p0[lk][0],
+                        lambda val, lk=list_key: p0[lk].__setitem__(0, val),
+                        max_chars,
+                        suffix="...",
+                    ):
+                        return obj, _json_dumps_compact(obj)
+
+    # 2. get_cue_image：二分缩减高转义 ocr_text 并置 ocr_text_truncated=True，保留完整图片元数据
+    if (
+        isinstance(obj.get("ocr_text"), str)
+        and "width" in obj
+        and "height" in obj
+        and "mime" in obj
+    ):
+        obj["ocr_text_truncated"] = True
+        if _shrink_field_in_obj(
+            obj,
+            lambda: obj["ocr_text"],
+            lambda val: obj.__setitem__("ocr_text", val),
+            max_chars,
+        ):
+            return obj, _json_dumps_compact(obj)
+
+    # 3. list_queue：裁减 items 列表尾部并同步更新 next_offset
+    if (
+        isinstance(obj.get("items"), list)
+        and "next_offset" in obj
+        and "counts" in obj
+    ):
+        items_list: list[Any] = obj["items"]
+        raw_next = obj.get("next_offset")
+        base_offset = (
+            max(0, int(raw_next) - len(items_list))
+            if isinstance(raw_next, int) and not isinstance(raw_next, bool)
+            else 0
+        )
+        while len(items_list) > 1 and len(_json_dumps_compact(obj)) > max_chars:
+            items_list.pop()
+            obj["next_offset"] = base_offset + len(items_list)
+        if len(_json_dumps_compact(obj)) <= max_chars:
+            return obj, _json_dumps_compact(obj)
+
+    # 4. get_training_samples：裁减 samples 列表尾部并同步更新 next_before_obs_id
+    if (
+        isinstance(obj.get("samples"), list)
+        and "obs_watermark" in obj
+        and "next_before_obs_id" in obj
+    ):
+        samples_list: list[dict[str, Any]] = obj["samples"]
+        while len(samples_list) > 1 and len(_json_dumps_compact(obj)) > max_chars:
+            samples_list.pop()
+            obj["next_before_obs_id"] = samples_list[-1]["obs_id"]
+        if len(_json_dumps_compact(obj)) <= max_chars:
+            return obj, _json_dumps_compact(obj)
+
+    # 5. get_cue：按历史记录、评论、配图文字、正文顺序缩减
+    if isinstance(obj.get("cue"), dict) and isinstance(obj.get("untrusted_post"), dict):
+        upost: dict[str, Any] = obj["untrusted_post"]
+        while len(_json_dumps_compact(obj)) > max_chars:
+            if isinstance(obj.get("observations"), list) and len(obj["observations"]) > 1:
+                obj["observations"].pop()
+            elif isinstance(obj.get("deliveries"), list) and len(obj["deliveries"]) > 1:
+                obj["deliveries"].pop()
+            elif isinstance(upost.get("comments"), list) and len(upost["comments"]) > 1:
+                upost["comments"].pop()
+            elif isinstance(upost.get("image_texts"), list) and len(upost["image_texts"]) > 1:
+                upost["image_texts"].pop()
+            else:
+                break
+        if len(_json_dumps_compact(obj)) <= max_chars:
+            return obj, _json_dumps_compact(obj)
+        if isinstance(upost.get("body"), str) and upost["body"]:
+            upost["body_truncated"] = True
+            if _shrink_field_in_obj(
+                obj,
+                lambda: upost["body"],
+                lambda val: upost.__setitem__("body", val),
+                max_chars,
+            ):
+                return obj, _json_dumps_compact(obj)
+
+    # 6. list_skill_versions：裁减 versions 尾部
+    if isinstance(obj.get("versions"), list) and "profile_key" in obj:
+        vers: list[Any] = obj["versions"]
+        while len(vers) > 1 and len(_json_dumps_compact(obj)) > max_chars:
+            vers.pop()
+        if len(_json_dumps_compact(obj)) <= max_chars:
+            return obj, _json_dumps_compact(obj)
+
+    # 7. get_skill / get_skill_proposal / save_skill_proposal：处理 files 与 diff
+    if isinstance(obj.get("files"), list):
+        flist: list[dict[str, Any]] = obj["files"]
+        tfiles: list[str] = (
+            obj["truncated_files"] if isinstance(obj.get("truncated_files"), list) else []
+        )
+        obj["truncated_files"] = tfiles
+        while len(flist) > 1 and len(_json_dumps_compact(obj)) > max_chars:
+            popped = flist.pop()
+            p_name = str(popped.get("path") or "")
+            if p_name and p_name not in tfiles:
+                tfiles.append(p_name)
+        if len(_json_dumps_compact(obj)) <= max_chars:
+            return obj, _json_dumps_compact(obj)
+
+        if isinstance(obj.get("diff"), str) and len(_json_dumps_compact(obj["diff"])) > 8000:
+            obj["diff"] = _binary_search_str_prefix(
+                obj["diff"], 8000, suffix="\n...[diff 已截断]"
+            )
+            if len(_json_dumps_compact(obj)) <= max_chars:
+                return obj, _json_dumps_compact(obj)
+
+        if flist and isinstance(flist[0].get("content"), str):
+            f0_path = str(flist[0].get("path") or "")
+            if f0_path and f0_path not in tfiles:
+                tfiles.append(f0_path)
+            if _shrink_field_in_obj(
+                obj,
+                lambda: flist[0]["content"],
+                lambda val: flist[0].__setitem__("content", val),
+                max_chars,
+                suffix="\n...[内容超长已截断]",
+            ):
+                return obj, _json_dumps_compact(obj)
+
+    if isinstance(obj.get("diff"), str):
+        if _shrink_field_in_obj(
+            obj,
+            lambda: obj["diff"],
+            lambda val: obj.__setitem__("diff", val),
+            max_chars,
+            suffix="\n...[diff 已截断]",
+        ):
+            return obj, _json_dumps_compact(obj)
+
+    # 8. 通用结构化兜底：按 JSON 编码长度降序对非核心长字符串二分缩减，再缩减非核心长列表
+    str_slots: list[tuple[Any, Any, str]] = []
+    _collect_non_protected_str_slots(obj, str_slots)
+    str_slots.sort(key=lambda item: len(_json_dumps_compact(item[2])), reverse=True)
+    for container, key_or_idx, _orig_val in str_slots:
+        if len(_json_dumps_compact(obj)) <= max_chars:
+            break
+        _shrink_field_in_obj(
+            obj,
+            lambda c=container, k=key_or_idx: c[k],
+            lambda val, c=container, k=key_or_idx: c.__setitem__(k, val),
+            max_chars,
+            suffix="...",
+        )
+
+    if len(_json_dumps_compact(obj)) > max_chars:
+        list_slots: list[list[Any]] = []
+        _collect_non_protected_list_slots(obj, list_slots)
+        list_slots.sort(key=len, reverse=True)
+        for lst in list_slots:
+            while lst and len(_json_dumps_compact(obj)) > max_chars:
+                lst.pop()
+
+    if len(_json_dumps_compact(obj)) > max_chars and isinstance(obj.get("error"), str):
+        _shrink_field_in_obj(
+            obj,
+            lambda: obj["error"],
+            lambda val: obj.__setitem__("error", val),
+            max_chars,
+            suffix="...",
+        )
+
+    final_text = _json_dumps_compact(obj)
+    assert len(final_text) <= max_chars, (
+        f"结构化预算裁剪后仍超过 {max_chars} 字符上限：{len(final_text)}"
+    )
+    return obj, final_text
+
+
 # ============================================================================
 # MCP 服务端核心状态机与工具分发
 # ============================================================================
@@ -1374,6 +2152,22 @@ class MCPServer:
             return self._explicit_config_path.expanduser()
         return config.config_path()
 
+    @property
+    def _config_path(self) -> Path:
+        return self._effective_config_path()
+
+    def _build_sanitize_context(
+        self,
+        cfg: Config | None = None,
+        *,
+        extra_paths: Sequence[tuple[Path | str, str]] = (),
+    ) -> _SanitizeContext:
+        return _SanitizeContext(
+            cfg,
+            config_path=self._config_path,
+            extra_paths=extra_paths,
+        )
+
     def _build_instructions(self) -> str:
         mode_desc = (
             "只读模式（read-only，仅开放 8 个本地查询工具）"
@@ -1396,18 +2190,31 @@ class MCPServer:
             "图片下载识别与公开可见性抽检，请提示用户在终端使用 cuecraft 命令行工具完成。"
         )
 
+    def _format_sanitized_config_error(self, target: Path, exc: ConfigError) -> str:
+        err_ctx = self._build_sanitize_context(
+            None,
+            extra_paths=[
+                (target.parent, "<config_dir>"),
+                *((r, "<repo_root>") for r in config._active_repo_roots()),
+            ],
+        )
+        safe_detail = err_ctx.sanitize_str(str(exc), allow_config_path=False)
+        return _RAW_ABS_PATH_FALLBACK_RE.sub("<path>", safe_detail)
+
     def _load_config_strict(self) -> Config:
-        target = self._effective_config_path()
+        target = self._config_path
         if not target.is_file():
             raise _ToolCallError(
-                f"找不到配置文件（{_tilde_path(target)}）。"
-                "请先复制 config.example.toml 到该位置，并在终端运行 cuecraft init 初始化数据库。"
+                "找不到配置文件（<config_path>）。"
+                "请先复制 config.example.toml 到配置文件位置，"
+                "并在终端运行 cuecraft init 初始化数据库。"
             )
         try:
             return config.load(target)
         except ConfigError as e:
+            safe_detail = self._format_sanitized_config_error(target, e)
             raise _ToolCallError(
-                f"配置文件校验未通过：{e}"
+                f"配置文件校验未通过：{safe_detail}"
                 "（修复配置后可在终端运行 cuecraft init 或 cuecraft status 检查）"
             ) from e
 
@@ -1503,11 +2310,15 @@ class MCPServer:
         self,
         message: str,
         cfg: Config | None = None,
+        *,
+        ctx: _SanitizeContext | None = None,
     ) -> dict[str, Any]:
-        safe_msg = _sanitize_error_message(message, cfg)
-        payload = {"error": safe_msg}
+        active_ctx = ctx if ctx is not None else self._build_sanitize_context(cfg)
+        safe_msg = _sanitize_error_message(message, cfg, ctx=active_ctx)
+        _, text = _fit_json_budget({"error": safe_msg}, MAX_TEXT_CHARS)
+        assert len(text) <= MAX_TEXT_CHARS
         return {
-            "content": [{"type": "text", "text": _json_dumps_compact(payload)}],
+            "content": [{"type": "text", "text": text}],
             "isError": True,
         }
 
@@ -1517,19 +2328,12 @@ class MCPServer:
         cfg: Config | None = None,
         *,
         extra_content: list[dict[str, Any]] | None = None,
+        ctx: _SanitizeContext | None = None,
     ) -> dict[str, Any]:
-        sanitized = _sanitize_outbound(data, cfg)
-        text = _json_dumps_compact(sanitized)
-        if len(text) > MAX_TEXT_CHARS:
-            fallback = {
-                "truncated": True,
-                "notice": (
-                    "返回内容超出 24000 字符上限，已执行出口保护截断；请缩小 limit 参数分页读取。"
-                ),
-                "preview": text[: MAX_TEXT_CHARS - 300],
-            }
-            sanitized = fallback
-            text = _json_dumps_compact(fallback)
+        active_ctx = ctx if ctx is not None else self._build_sanitize_context(cfg)
+        sanitized = active_ctx.sanitize_obj(data)
+        fitted_obj, text = _fit_json_budget(sanitized, MAX_TEXT_CHARS)
+        assert len(text) <= MAX_TEXT_CHARS
 
         content_blocks: list[dict[str, Any]] = [{"type": "text", "text": text}]
         if extra_content:
@@ -1537,7 +2341,7 @@ class MCPServer:
 
         res: dict[str, Any] = {"content": content_blocks}
         if self._protocol_version in STRUCTURED_CONTENT_VERSIONS:
-            res["structuredContent"] = sanitized
+            res["structuredContent"] = fitted_obj
         return res
 
     def _rpc_tools_call(self, params: dict[str, Any]) -> tuple[dict[str, Any], str]:
@@ -1576,54 +2380,57 @@ class MCPServer:
 
         tool_def = ALL_TOOL_MAP[name]
         loaded_cfg: Config | None = None
+        ctx: _SanitizeContext | None = None
         try:
             _validate_value_against_schema(args, tool_def["inputSchema"], path="")
             if name == "get_status":
                 data, loaded_cfg = self._tool_get_status()
-                return self._make_success_tool_result(data, loaded_cfg), audit_tag
+                ctx = self._build_sanitize_context(loaded_cfg)
+                return self._make_success_tool_result(data, loaded_cfg, ctx=ctx), audit_tag
 
             loaded_cfg = self._load_config_strict()
+            ctx = self._build_sanitize_context(loaded_cfg)
             if name == "list_queue":
-                data = self._tool_list_queue(loaded_cfg, args)
-                return self._make_success_tool_result(data, loaded_cfg), audit_tag
+                data = self._tool_list_queue(loaded_cfg, args, ctx=ctx)
+                return self._make_success_tool_result(data, loaded_cfg, ctx=ctx), audit_tag
             if name == "get_cue":
-                data = self._tool_get_cue(loaded_cfg, args)
-                return self._make_success_tool_result(data, loaded_cfg), audit_tag
+                data = self._tool_get_cue(loaded_cfg, args, ctx=ctx)
+                return self._make_success_tool_result(data, loaded_cfg, ctx=ctx), audit_tag
             if name == "get_cue_image":
-                meta, img_block = self._tool_get_cue_image(loaded_cfg, args)
+                meta, img_block = self._tool_get_cue_image(loaded_cfg, args, ctx=ctx)
                 return (
                     self._make_success_tool_result(
-                        meta, loaded_cfg, extra_content=[img_block]
+                        meta, loaded_cfg, extra_content=[img_block], ctx=ctx
                     ),
                     audit_tag,
                 )
             if name == "get_training_samples":
-                data = self._tool_get_training_samples(loaded_cfg, args)
-                return self._make_success_tool_result(data, loaded_cfg), audit_tag
+                data = self._tool_get_training_samples(loaded_cfg, args, ctx=ctx)
+                return self._make_success_tool_result(data, loaded_cfg, ctx=ctx), audit_tag
             if name == "get_skill":
-                data = self._tool_get_skill(loaded_cfg, args)
-                return self._make_success_tool_result(data, loaded_cfg), audit_tag
+                data = self._tool_get_skill(loaded_cfg, args, ctx=ctx)
+                return self._make_success_tool_result(data, loaded_cfg, ctx=ctx), audit_tag
             if name == "list_skill_versions":
-                data = self._tool_list_skill_versions(loaded_cfg, args)
-                return self._make_success_tool_result(data, loaded_cfg), audit_tag
+                data = self._tool_list_skill_versions(loaded_cfg, args, ctx=ctx)
+                return self._make_success_tool_result(data, loaded_cfg, ctx=ctx), audit_tag
             if name == "get_skill_proposal":
-                data = self._tool_get_skill_proposal(loaded_cfg, args)
-                return self._make_success_tool_result(data, loaded_cfg), audit_tag
+                data = self._tool_get_skill_proposal(loaded_cfg, args, ctx=ctx)
+                return self._make_success_tool_result(data, loaded_cfg, ctx=ctx), audit_tag
             if name == "import_cue":
                 data = self._tool_import_cue(loaded_cfg, args)
-                return self._make_success_tool_result(data, loaded_cfg), audit_tag
+                return self._make_success_tool_result(data, loaded_cfg, ctx=ctx), audit_tag
             if name == "record_observation":
                 data = self._tool_record_observation(loaded_cfg, args)
-                return self._make_success_tool_result(data, loaded_cfg), audit_tag
+                return self._make_success_tool_result(data, loaded_cfg, ctx=ctx), audit_tag
             if name == "mark_delivery_posted":
                 data = self._tool_mark_delivery_posted(loaded_cfg, args)
-                return self._make_success_tool_result(data, loaded_cfg), audit_tag
+                return self._make_success_tool_result(data, loaded_cfg, ctx=ctx), audit_tag
             if name == "record_visibility_check":
                 data = self._tool_record_visibility_check(loaded_cfg, args)
-                return self._make_success_tool_result(data, loaded_cfg), audit_tag
+                return self._make_success_tool_result(data, loaded_cfg, ctx=ctx), audit_tag
             if name == "save_skill_proposal":
-                data = self._tool_save_skill_proposal(loaded_cfg, args)
-                return self._make_success_tool_result(data, loaded_cfg), audit_tag
+                data = self._tool_save_skill_proposal(loaded_cfg, args, ctx=ctx)
+                return self._make_success_tool_result(data, loaded_cfg, ctx=ctx), audit_tag
             raise _JsonRpcMethodError(-32602, "未知工具")
         except (
             _ToolCallError,
@@ -1636,19 +2443,21 @@ class MCPServer:
             ConfigError,
         ) as e:
             return (
-                self._make_error_tool_result(str(e), loaded_cfg),
+                self._make_error_tool_result(str(e), loaded_cfg, ctx=ctx),
                 f"{audit_tag}:tool_error",
             )
         except sqlite3.OperationalError as e:
             return (
-                self._make_error_tool_result(f"数据库操作失败或正忙：{e}", loaded_cfg),
+                self._make_error_tool_result(f"数据库操作失败或正忙：{e}", loaded_cfg, ctx=ctx),
                 f"{audit_tag}:tool_error",
             )
         except Exception as e:
             err_name = type(e).__name__
             print(f"[mcp_server] 内部异常 ({name}): {err_name}", file=sys.stderr)
             return (
-                self._make_error_tool_result("服务内部出错（详情见 stderr）", loaded_cfg),
+                self._make_error_tool_result(
+                    "服务内部出错（详情见 stderr）", loaded_cfg, ctx=ctx
+                ),
                 f"{audit_tag}:internal_error",
             )
 
@@ -1702,21 +2511,30 @@ class MCPServer:
                 cfg,
             )
 
+        ctx = self._build_sanitize_context(cfg)
         with self._open_existing_db(cfg, readonly=True) as conn:
+            applied_slugs = {
+                str(r["profile_key"])
+                for r in conn.execute(
+                    "SELECT DISTINCT profile_key FROM skill_versions WHERE status='applied'"
+                ).fetchall()
+            }
+            counts_by_slug: dict[str, dict[str, int]] = {}
+            for crow in conn.execute(
+                """SELECT profile_key, status, COUNT(*) AS cnt
+                   FROM profile_cues
+                   GROUP BY profile_key, status"""
+            ).fetchall():
+                pkey = str(crow["profile_key"])
+                st = str(crow["status"])
+                bucket = counts_by_slug.setdefault(pkey, {s: 0 for s in QUEUE_STATUSES})
+                if st in bucket:
+                    bucket[st] = int(crow["cnt"])
+
             profiles_out: list[dict[str, Any]] = []
             for prof in cfg.profiles.values():
-                has_applied = db.latest_applied_skill(conn, prof.slug) is not None
-                counts: dict[str, int] = {s: 0 for s in QUEUE_STATUSES}
-                for crow in conn.execute(
-                    """SELECT status, COUNT(*) AS cnt
-                       FROM profile_cues
-                       WHERE profile_key=?
-                       GROUP BY status""",
-                    (prof.slug,),
-                ).fetchall():
-                    st = str(crow["status"])
-                    if st in counts:
-                        counts[st] = int(crow["cnt"])
+                has_applied = prof.slug in applied_slugs
+                counts = dict(counts_by_slug.get(prof.slug, {s: 0 for s in QUEUE_STATUSES}))
                 counts["all"] = sum(counts[s] for s in QUEUE_STATUSES)
                 profiles_out.append(
                     {
@@ -1748,11 +2566,12 @@ class MCPServer:
             for plat in platforms_to_check:
                 cd = db.active_cooldown(conn, plat)
                 if cd is not None:
+                    clean_reason = ctx.sanitize_str(str(cd["reason"] or ""))[:300]
                     active_cooldowns.append(
                         {
                             "platform": str(cd["platform"]),
                             "until": _to_iso_beijing(cd["until"]),
-                            "reason": str(cd["reason"] or "")[:300],
+                            "reason": clean_reason,
                         }
                     )
 
@@ -1771,7 +2590,14 @@ class MCPServer:
             cfg,
         )
 
-    def _tool_list_queue(self, cfg: Config, args: dict[str, Any]) -> dict[str, Any]:
+    def _tool_list_queue(
+        self,
+        cfg: Config,
+        args: dict[str, Any],
+        *,
+        ctx: _SanitizeContext | None = None,
+    ) -> dict[str, Any]:
+        active_ctx = ctx if ctx is not None else self._build_sanitize_context(cfg)
         profile = self._resolve_profile_arg(cfg, str(args["profile"]))
         status = str(args.get("status") or "new")
         search = str(args.get("search") or "")
@@ -1803,25 +2629,30 @@ class MCPServer:
                     counts[st] = int(crow["cnt"])
             counts["all"] = sum(counts[s] for s in QUEUE_STATUSES)
 
+        # 先脱敏、后裁剪，防止敏感参数或路径在截断边界处被劈成半截泄露
         items: list[dict[str, Any]] = []
         for r in page_rows:
-            body_raw = str(r["body"] or "").strip()
+            clean_triage = active_ctx.sanitize_str(str(r["triage_reason"] or ""))[:200]
+            clean_kw = active_ctx.sanitize_str(str(r["source_keyword"] or ""))[:100]
+            clean_url = active_ctx.sanitize_str(str(r["url"] or ""), is_url_field=True)[:500]
+            clean_title = active_ctx.sanitize_str(str(r["title"] or ""))[:200]
+            clean_body = active_ctx.sanitize_str(str(r["body"] or "").strip())[:200]
             items.append(
                 {
                     "platform": str(r["platform"]),
                     "note_id": str(r["note_id"]),
                     "status": str(r["status"]),
                     "triage_score": r["triage_score"],
-                    "triage_reason": str(r["triage_reason"] or "")[:200],
-                    "source_keyword": str(r["source_keyword"] or "")[:100],
+                    "triage_reason": clean_triage,
+                    "source_keyword": clean_kw,
                     "queued_at": _to_iso_beijing(r["queued_at"]),
                     "published_at": _to_iso_beijing(r["published_at"]),
                     "likes": r["likes"],
                     "comments_count": r["comments_count"],
                     "image_count": int(r["image_count"] or 0),
-                    "url": workbench_ops.sanitize_public_url(str(r["url"] or ""))[:500],
-                    "untrusted_title": str(r["title"] or "")[:200],
-                    "untrusted_excerpt": body_raw[:200],
+                    "url": clean_url,
+                    "untrusted_title": clean_title,
+                    "untrusted_excerpt": clean_body,
                 }
             )
 
@@ -1834,7 +2665,7 @@ class MCPServer:
                 "counts": counts,
                 "next_offset": offset + len(items),
             }
-            if len(_json_dumps_compact(_sanitize_outbound(probe_out, cfg))) <= MAX_TEXT_CHARS - 200:
+            if len(_json_dumps_compact(probe_out)) <= MAX_TEXT_CHARS:
                 break
             items.pop()
             trimmed = True
@@ -1854,7 +2685,14 @@ class MCPServer:
             raise _ToolCallError(f"note_id 格式不合法：{raw_note_id!r}")
         return nid
 
-    def _tool_get_cue(self, cfg: Config, args: dict[str, Any]) -> dict[str, Any]:
+    def _tool_get_cue(
+        self,
+        cfg: Config,
+        args: dict[str, Any],
+        *,
+        ctx: _SanitizeContext | None = None,
+    ) -> dict[str, Any]:
+        active_ctx = ctx if ctx is not None else self._build_sanitize_context(cfg)
         profile = self._resolve_profile_arg(cfg, str(args["profile"]))
         platform = str(args["platform"])
         note_id = self._validate_note_id_arg(str(args["note_id"]))
@@ -1868,13 +2706,13 @@ class MCPServer:
         cue_meta = {
             "platform": str(raw_cue.get("platform") or platform),
             "note_id": str(raw_cue.get("note_id") or note_id),
-            "origin": str(raw_cue.get("origin") or ""),
-            "url": workbench_ops.sanitize_public_url(str(raw_cue.get("url") or "")),
+            "origin": active_ctx.sanitize_str(str(raw_cue.get("origin") or "")),
+            "url": active_ctx.sanitize_str(str(raw_cue.get("url") or ""), is_url_field=True),
             "note_type": str(raw_cue.get("note_type") or "unknown"),
             "status": str(raw_cue.get("status") or ""),
-            "source_keyword": str(raw_cue.get("source_keyword") or ""),
+            "source_keyword": active_ctx.sanitize_str(str(raw_cue.get("source_keyword") or "")),
             "triage_score": raw_cue.get("triage_score"),
-            "triage_reason": str(raw_cue.get("triage_reason") or ""),
+            "triage_reason": active_ctx.sanitize_str(str(raw_cue.get("triage_reason") or "")),
             "likes": raw_cue.get("likes"),
             "collects": raw_cue.get("collects"),
             "comments_count": raw_cue.get("comments_count"),
@@ -1885,14 +2723,14 @@ class MCPServer:
             "content_fetched_at": _to_iso_beijing(raw_cue.get("content_fetched_at")),
         }
 
-        raw_body = str(raw_cue.get("body") or "")
-        body_truncated = len(raw_body) > 3000
-        body_out = raw_body[:3000]
+        clean_body = active_ctx.sanitize_str(str(raw_cue.get("body") or ""))
+        body_truncated = len(clean_body) > 3000
+        body_out = clean_body[:3000]
 
         image_texts: list[str] = []
         ocr_budget = 5000
         for img in view["images"]:
-            ocr = str(img.get("ocr_text") or "").strip()
+            ocr = active_ctx.sanitize_str(str(img.get("ocr_text") or "").strip())
             if not ocr or ocr_budget <= 0:
                 continue
             clipped = ocr[: min(2000, ocr_budget)]
@@ -1903,19 +2741,21 @@ class MCPServer:
         for c in view["comments"][:20]:
             comments_out.append(
                 {
-                    "text": str(c.get("text") or "")[:300],
+                    "text": active_ctx.sanitize_str(str(c.get("text") or ""))[:300],
                     "likes": c.get("likes"),
-                    "author_name": str(c.get("author_name") or "")[:64],
+                    "author_name": active_ctx.sanitize_str(str(c.get("author_name") or ""))[:64],
                     "rank": int(c.get("rank") or 0),
                 }
             )
 
         untrusted_post = {
-            "title": str(raw_cue.get("title") or "")[:300],
+            "title": active_ctx.sanitize_str(str(raw_cue.get("title") or ""))[:300],
             "body": body_out,
             "body_truncated": body_truncated,
-            "tags": [str(t)[:64] for t in (raw_cue.get("tags") or [])[:30]],
-            "author_name": str(raw_cue.get("author_name") or "")[:64],
+            "tags": [
+                active_ctx.sanitize_str(str(t))[:64] for t in (raw_cue.get("tags") or [])[:30]
+            ],
+            "author_name": active_ctx.sanitize_str(str(raw_cue.get("author_name") or ""))[:64],
             "image_texts": image_texts,
             "comments": comments_out,
         }
@@ -1932,7 +2772,7 @@ class MCPServer:
 
         observations_out: list[dict[str, Any]] = []
         for obs in view["observations"][:20]:
-            item = _convert_row_timestamps(dict(obs))
+            item = active_ctx.sanitize_obj(_convert_row_timestamps(dict(obs)))
             if profile.mode == "observe":
                 item["draft_id"] = None
                 item["draft_visible"] = 0
@@ -1944,7 +2784,7 @@ class MCPServer:
 
         deliveries_out: list[dict[str, Any]] = []
         for deliv in view["deliveries"][:20]:
-            d_item = _convert_row_timestamps(dict(deliv))
+            d_item = active_ctx.sanitize_obj(_convert_row_timestamps(dict(deliv)))
             if isinstance(d_item.get("posted_text"), str) and len(d_item["posted_text"]) > 2000:
                 d_item["posted_text"] = d_item["posted_text"][:2000]
             if isinstance(d_item.get("human_reply"), str) and len(d_item["human_reply"]) > 2000:
@@ -1966,7 +2806,7 @@ class MCPServer:
         if profile.mode == "assist":
             raw_draft = view.get("draft")
             if isinstance(raw_draft, dict):
-                draft_item = _convert_row_timestamps(dict(raw_draft))
+                draft_item = active_ctx.sanitize_obj(_convert_row_timestamps(dict(raw_draft)))
                 if (
                     isinstance(draft_item.get("draft_text"), str)
                     and len(draft_item["draft_text"]) > 4000
@@ -1977,27 +2817,16 @@ class MCPServer:
             else:
                 out["draft"] = None
 
-        # 确保极端大历史记录下整体 JSON 严格不超过 24000 字符
-        while len(_json_dumps_compact(_sanitize_outbound(out, cfg))) > MAX_TEXT_CHARS - 200:
-            if len(out["observations"]) > 1:
-                out["observations"].pop()
-            elif len(out["deliveries"]) > 1:
-                out["deliveries"].pop()
-            elif len(out["untrusted_post"]["comments"]) > 3:
-                out["untrusted_post"]["comments"].pop()
-            elif len(out["untrusted_post"]["image_texts"]) > 1:
-                out["untrusted_post"]["image_texts"].pop()
-            elif len(out["untrusted_post"]["body"]) > 800:
-                out["untrusted_post"]["body"] = out["untrusted_post"]["body"][:800]
-                out["untrusted_post"]["body_truncated"] = True
-            else:
-                break
-
         return out
 
     def _tool_get_cue_image(
-        self, cfg: Config, args: dict[str, Any]
+        self,
+        cfg: Config,
+        args: dict[str, Any],
+        *,
+        ctx: _SanitizeContext | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
+        active_ctx = ctx if ctx is not None else self._build_sanitize_context(cfg)
         profile = self._resolve_profile_arg(cfg, str(args["profile"]))
         platform = str(args["platform"])
         note_id = self._validate_note_id_arg(str(args["note_id"]))
@@ -2017,11 +2846,12 @@ class MCPServer:
                    WHERE platform=? AND note_id=? AND idx=?""",
                 (platform, note_id, idx),
             ).fetchone()
-            ocr_text = str(img_row["ocr_text"] or "").strip() if img_row is not None else ""
+            raw_ocr = str(img_row["ocr_text"] or "").strip() if img_row is not None else ""
 
+        clean_ocr = active_ctx.sanitize_str(raw_ocr)
         ocr_fallback_hint = (
-            f"已识别的图片文字（ocr_text）：{ocr_text[:1200]}"
-            if ocr_text
+            f"已识别的图片文字（ocr_text）：{clean_ocr[:1200]}"
+            if clean_ocr
             else "当前无可用 ocr_text。"
         )
         effective_max = min(cfg.images.max_bytes, MAX_INLINE_IMAGE_BYTES)
@@ -2069,7 +2899,7 @@ class MCPServer:
         dims = _parse_image_dimensions(data, actual_mime)
         if dims is None:
             raise _ToolCallError(
-                f"无法从图片文件头解析有效宽高，已拒绝返回图片。{ocr_fallback_hint}"
+                f"图片容器已截断、损坏或无法解析有效宽高，已拒绝返回图片。{ocr_fallback_hint}"
             )
         width, height = dims
         if width >= MAX_IMAGE_DIMENSION or height >= MAX_IMAGE_DIMENSION:
@@ -2078,7 +2908,7 @@ class MCPServer:
                 f"已拒绝内联返回。{ocr_fallback_hint}"
             )
 
-        meta = {
+        meta: dict[str, Any] = {
             "profile_key": profile.slug,
             "platform": platform,
             "note_id": note_id,
@@ -2087,8 +2917,10 @@ class MCPServer:
             "bytes": len(data),
             "width": width,
             "height": height,
-            "ocr_text": ocr_text[:16000],
+            "ocr_text": clean_ocr[:16000],
         }
+        if len(clean_ocr) > 16000:
+            meta["ocr_text_truncated"] = True
         image_block = {
             "type": "image",
             "data": base64.b64encode(data).decode("ascii"),
@@ -2097,12 +2929,16 @@ class MCPServer:
         return meta, image_block
 
     def _tool_get_training_samples(
-        self, cfg: Config, args: dict[str, Any]
+        self,
+        cfg: Config,
+        args: dict[str, Any],
+        *,
+        ctx: _SanitizeContext | None = None,
     ) -> dict[str, Any]:
+        active_ctx = ctx if ctx is not None else self._build_sanitize_context(cfg)
         profile = self._resolve_profile_arg(cfg, str(args["profile"]))
         before_obs_id = args.get("before_obs_id")
         limit = int(args.get("limit", 15))
-        distill = _distill_mod()
 
         with self._open_existing_db(cfg, readonly=True) as conn:
             wm_row = conn.execute(
@@ -2126,7 +2962,13 @@ class MCPServer:
 
         serialized: list[dict[str, Any]] = []
         for s in page_samples:
-            safe_post = distill.sanitize_post_for_prompt(s.post)
+            pre_post = PostView(
+                title=active_ctx.sanitize_str(s.post.title),
+                body=active_ctx.sanitize_str(s.post.body),
+                image_texts=[active_ctx.sanitize_str(t) for t in s.post.image_texts],
+                top_comments=[active_ctx.sanitize_str(c) for c in s.post.top_comments],
+            )
+            safe_post = skill_store.sanitize_post_for_prompt(pre_post)
             item: dict[str, Any] = {
                 "obs_id": s.obs_id,
                 "action": s.action,
@@ -2137,12 +2979,12 @@ class MCPServer:
                     "image_texts": list(safe_post.image_texts),
                     "top_comments": list(safe_post.top_comments),
                 },
-                "human_reply": s.human_reply[:4000],
-                "skip_reason": s.skip_reason[:100],
-                "human_note": s.human_note[:1000],
+                "human_reply": active_ctx.sanitize_str(s.human_reply)[:4000],
+                "skip_reason": active_ctx.sanitize_str(s.skip_reason)[:100],
+                "human_note": active_ctx.sanitize_str(s.human_note)[:1000],
             }
             if profile.mode == "assist" and s.draft_text is not None:
-                item["draft_text"] = s.draft_text[:4000]
+                item["draft_text"] = active_ctx.sanitize_str(s.draft_text)[:4000]
             serialized.append(item)
 
         trimmed = False
@@ -2153,7 +2995,7 @@ class MCPServer:
                 "samples": serialized,
                 "next_before_obs_id": serialized[-1]["obs_id"],
             }
-            if len(_json_dumps_compact(_sanitize_outbound(probe, cfg))) <= MAX_TEXT_CHARS - 200:
+            if len(_json_dumps_compact(probe)) <= MAX_TEXT_CHARS:
                 break
             serialized.pop()
             trimmed = True
@@ -2168,7 +3010,14 @@ class MCPServer:
             "next_before_obs_id": next_cursor,
         }
 
-    def _tool_get_skill(self, cfg: Config, args: dict[str, Any]) -> dict[str, Any]:
+    def _tool_get_skill(
+        self,
+        cfg: Config,
+        args: dict[str, Any],
+        *,
+        ctx: _SanitizeContext | None = None,
+    ) -> dict[str, Any]:
+        active_ctx = ctx if ctx is not None else self._build_sanitize_context(cfg)
         profile = self._resolve_profile_arg(cfg, str(args["profile"]))
         with self._open_existing_db(cfg, readonly=True) as conn:
             applied = db.latest_applied_skill(conn, profile.slug)
@@ -2186,7 +3035,7 @@ class MCPServer:
         applied_meta = {
             "version_id": int(applied["version_id"]),
             "kind": str(applied["kind"]),
-            "summary": str(applied["summary"] or ""),
+            "summary": active_ctx.sanitize_str(str(applied["summary"] or "")),
             "content_sha256": recorded_sha,
             "applied_at": _to_iso_beijing(applied["applied_at"]),
         }
@@ -2197,10 +3046,9 @@ class MCPServer:
 
         files_out: list[dict[str, Any]] = []
         truncated_files: list[str] = list(skipped_files)
-        char_used = 0
-        file_budget = 21_000
 
-        for rel_path, content in readable_files:
+        for rel_path, raw_content in readable_files:
+            content = active_ctx.sanitize_str(raw_content)
             candidate = [*files_out, {"path": rel_path, "content": content}]
             probe = {
                 "profile_key": profile.slug,
@@ -2209,18 +3057,11 @@ class MCPServer:
                 "files": candidate,
                 "truncated_files": [*truncated_files, rel_path],
             }
-            if (
-                char_used + len(content) <= file_budget
-                and len(_json_dumps_compact(_sanitize_outbound(probe, cfg)))
-                <= MAX_TEXT_CHARS - 200
-            ):
+            if len(_json_dumps_compact(probe)) <= MAX_TEXT_CHARS - 200:
                 files_out.append({"path": rel_path, "content": content})
-                char_used += len(content)
             else:
                 if rel_path == "SKILL.md" and not files_out:
-                    clipped = content[:18_000] + "\n...[内容超长已截断]"
-                    files_out.append({"path": rel_path, "content": clipped})
-                    char_used += len(clipped)
+                    files_out.append({"path": rel_path, "content": content})
                 if rel_path not in truncated_files:
                     truncated_files.append(rel_path)
 
@@ -2233,8 +3074,13 @@ class MCPServer:
         }
 
     def _tool_list_skill_versions(
-        self, cfg: Config, args: dict[str, Any]
+        self,
+        cfg: Config,
+        args: dict[str, Any],
+        *,
+        ctx: _SanitizeContext | None = None,
     ) -> dict[str, Any]:
+        active_ctx = ctx if ctx is not None else self._build_sanitize_context(cfg)
         profile = self._resolve_profile_arg(cfg, str(args["profile"]))
         limit = int(args.get("limit", 20))
         with self._open_existing_db(cfg, readonly=True) as conn:
@@ -2261,10 +3107,10 @@ class MCPServer:
                         if r["parent_version_id"] is not None
                         else None
                     ),
-                    "summary": str(r["summary"] or "")[:300],
+                    "summary": active_ctx.sanitize_str(str(r["summary"] or ""))[:300],
                     "sample_count": int(r["sample_count"] or 0),
                     "obs_watermark": int(r["obs_watermark"] or 0),
-                    "model": str(r["model"] or "")[:64],
+                    "model": active_ctx.sanitize_str(str(r["model"] or ""))[:64],
                     "content_sha256": str(r["content_sha256"] or ""),
                     "created_at": _to_iso_beijing(r["created_at"]),
                     "applied_at": _to_iso_beijing(r["applied_at"]),
@@ -2273,7 +3119,7 @@ class MCPServer:
 
         while len(versions) > 1:
             probe = {"profile_key": profile.slug, "versions": versions}
-            if len(_json_dumps_compact(_sanitize_outbound(probe, cfg))) <= MAX_TEXT_CHARS - 200:
+            if len(_json_dumps_compact(probe)) <= MAX_TEXT_CHARS:
                 break
             versions.pop()
 
@@ -2283,28 +3129,32 @@ class MCPServer:
         }
 
     def _tool_get_skill_proposal(
-        self, cfg: Config, args: dict[str, Any]
+        self,
+        cfg: Config,
+        args: dict[str, Any],
+        *,
+        ctx: _SanitizeContext | None = None,
     ) -> dict[str, Any]:
+        active_ctx = ctx if ctx is not None else self._build_sanitize_context(cfg)
         profile = self._resolve_profile_arg(cfg, str(args["profile"]))
         version_id = int(args["version_id"])
-        distill = _distill_mod()
 
         with self._open_existing_db(cfg, readonly=True) as conn:
-            row, bundle = distill.load_saved_proposal(conn, cfg, profile, version_id)
+            row, bundle = skill_store.load_saved_proposal(conn, cfg, profile, version_id)
 
         current = _safe_load_skill_bundle_for_diff(cfg.skill_dir_for(profile))
-        raw_diff = distill.compute_bundle_diff(current, bundle)
+        raw_diff = active_ctx.sanitize_str(skill_store.compute_bundle_diff(current, bundle))
         if len(raw_diff) > MAX_DIFF_CHARS:
             diff_out = raw_diff[: MAX_DIFF_CHARS - 30] + "\n...[diff 已截断]"
         else:
             diff_out = raw_diff
 
-        apply_cmd = _build_apply_command(
-            self._effective_config_path(), profile.slug, version_id
-        )
-        ordered_files: list[tuple[str, str]] = [("SKILL.md", bundle.skill_md)]
+        apply_cmd = _build_apply_command(self._config_path, profile.slug, version_id)
+        ordered_files: list[tuple[str, str]] = [
+            ("SKILL.md", active_ctx.sanitize_str(bundle.skill_md))
+        ]
         for rel, content in sorted(bundle.references.items()):
-            ordered_files.append((rel, content))
+            ordered_files.append((rel, active_ctx.sanitize_str(content)))
 
         files_out: list[dict[str, Any]] = []
         truncated_files: list[str] = []
@@ -2318,10 +3168,10 @@ class MCPServer:
                 if row["parent_version_id"] is not None
                 else None
             ),
-            "summary": str(row["summary"] or ""),
+            "summary": active_ctx.sanitize_str(str(row["summary"] or "")),
             "sample_count": int(row["sample_count"] or 0),
             "obs_watermark": int(row["obs_watermark"] or 0),
-            "model": str(row["model"] or ""),
+            "model": active_ctx.sanitize_str(str(row["model"] or "")),
             "content_sha256": str(row["content_sha256"] or ""),
             "created_at": _to_iso_beijing(row["created_at"]),
             "diff": diff_out,
@@ -2336,13 +3186,11 @@ class MCPServer:
                 "files": [*files_out, {"path": rel_path, "content": content}],
                 "truncated_files": [*truncated_files, rel_path],
             }
-            if len(_json_dumps_compact(_sanitize_outbound(probe, cfg))) <= MAX_TEXT_CHARS - 250:
+            if len(_json_dumps_compact(probe)) <= MAX_TEXT_CHARS - 250:
                 files_out.append({"path": rel_path, "content": content})
             else:
                 if rel_path == "SKILL.md" and not files_out:
-                    avail = max(1500, MAX_TEXT_CHARS - len(diff_out) - 2500)
-                    clipped = content[:avail] + "\n...[内容超长已截断]"
-                    files_out.append({"path": rel_path, "content": clipped})
+                    files_out.append({"path": rel_path, "content": content})
                 truncated_files.append(rel_path)
 
         return base_shell
@@ -2458,8 +3306,13 @@ class MCPServer:
             )
 
     def _tool_save_skill_proposal(
-        self, cfg: Config, args: dict[str, Any]
+        self,
+        cfg: Config,
+        args: dict[str, Any],
+        *,
+        ctx: _SanitizeContext | None = None,
     ) -> dict[str, Any]:
+        active_ctx = ctx if ctx is not None else self._build_sanitize_context(cfg)
         # 1. 单进程保存次数上限 20 次
         if self._proposal_save_count >= MAX_PROPOSALS_PER_PROCESS:
             raise _ToolCallError(
@@ -2476,33 +3329,39 @@ class MCPServer:
         if _BLOCK_HEADER_GUARD_RE.search(raw_summary):
             raise _ToolCallError("参数 summary 不能包含 === 分隔块标记")
 
-        skill_md = str(args["skill_md"])
-        if len(skill_md.encode("utf-8")) > MAX_SKILL_PROPOSAL_BYTES:
+        raw_skill_md = str(args["skill_md"])
+        if len(raw_skill_md.encode("utf-8")) > MAX_SKILL_PROPOSAL_BYTES:
             raise _ToolCallError(
                 f"参数 skill_md 的 UTF-8 字节数超过 {MAX_SKILL_PROPOSAL_BYTES} 上限"
             )
+        skill_md = skill_store.normalize_newlines(raw_skill_md)
         if _BLOCK_HEADER_GUARD_RE.search(skill_md):
             raise _ToolCallError("参数 skill_md 内不能夹带 === SUMMARY === 或 === FILE: === 分隔头")
 
         raw_refs: list[dict[str, Any]] = list(args.get("references") or [])
-        seen_names: set[str] = set()
+        seen_folded: dict[str, str] = {"skill.md": "SKILL.md"}
         validated_refs: list[tuple[str, str]] = []
         for idx, item in enumerate(raw_refs):
             ref_name = str(item["name"])
-            ref_content = str(item["content"])
+            raw_ref_content = str(item["content"])
             if not _SAFE_REF_NAME_RE.fullmatch(ref_name):
                 raise _ToolCallError(
                     f"references[{idx}].name 格式不合法（{ref_name!r}）："
                     "须匹配 ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\\.md$"
                 )
-            if ref_name in seen_names:
-                raise _ToolCallError(f"references 中存在重复文件名：{ref_name}")
-            seen_names.add(ref_name)
-            if len(ref_content.encode("utf-8")) > MAX_SKILL_PROPOSAL_BYTES:
+            folded = ref_name.casefold()
+            if folded in seen_folded:
+                raise _ToolCallError(
+                    f"references 中存在重复或大小写冲突的文件名："
+                    f"{seen_folded[folded]} 与 {ref_name}"
+                )
+            seen_folded[folded] = ref_name
+            if len(raw_ref_content.encode("utf-8")) > MAX_SKILL_PROPOSAL_BYTES:
                 raise _ToolCallError(
                     f"references[{idx}] ({ref_name}) 的 UTF-8 字节数超过 "
                     f"{MAX_SKILL_PROPOSAL_BYTES} 上限"
                 )
+            ref_content = skill_store.normalize_newlines(raw_ref_content)
             if not ref_content.strip():
                 raise _ToolCallError(f"references[{idx}] ({ref_name}) 内容不能为空")
             if _BLOCK_HEADER_GUARD_RE.search(ref_content):
@@ -2511,10 +3370,9 @@ class MCPServer:
 
         obs_watermark = int(args["obs_watermark"])
         expected_base_vid = int(args["expected_base_version_id"])
-        distill = _distill_mod()
 
         with self._open_existing_db(cfg, readonly=False) as conn:
-            # 2. 乐观基线核对
+            # 2. 乐观基线前置核对
             applied = db.latest_applied_skill(conn, profile.slug)
             current_vid = int(applied["version_id"]) if applied is not None else 0
             if expected_base_vid != current_vid:
@@ -2524,7 +3382,7 @@ class MCPServer:
                     "先重新读 get_skill"
                 )
 
-            # 3. 观察记录最大水位核对
+            # 3. 观察记录最大水位前置核对
             max_row = conn.execute(
                 "SELECT COALESCE(MAX(obs_id), 0) AS m FROM observations WHERE profile_key=?",
                 (profile.slug,),
@@ -2535,7 +3393,7 @@ class MCPServer:
                     f"obs_watermark（{obs_watermark}）超出当前分组观察记录范围（0..{max_obs_id}）"
                 )
 
-            # 4. 组装标准分块文本并复用 distill.parse_skill_blocks 脱敏与 frontmatter 校验
+            # 4. 组装标准分块文本并复用 skill_store.parse_skill_blocks 脱敏与 frontmatter 校验
             parts = [
                 "=== SUMMARY ===",
                 raw_summary.strip(),
@@ -2546,14 +3404,14 @@ class MCPServer:
                 parts.append(f"=== FILE: references/{ref_name} ===")
                 parts.append(ref_content.rstrip())
             block_text = "\n".join(parts) + "\n"
-            parsed_summary, bundle = distill.parse_skill_blocks(
+            parsed_summary, bundle = skill_store.parse_skill_blocks(
                 block_text, expected_slug=profile.slug
             )
 
             # 5. 计算与现役目录的 diff
             current_bundle = _safe_load_skill_bundle_for_diff(cfg.skill_dir_for(profile))
             kind = "cold_start" if current_bundle is None else "diff"
-            full_diff = distill.compute_bundle_diff(current_bundle, bundle)
+            full_diff = skill_store.compute_bundle_diff(current_bundle, bundle)
 
             # 6. 统计有效样本数与来源元数据
             cnt_row = conn.execute(
@@ -2565,9 +3423,9 @@ class MCPServer:
             sample_count = int(cnt_row["cnt"] or 0) if cnt_row is not None else 0
             model_tag = f"mcp:{self._client_id}"
             prompt_hash = hashlib.sha256(block_text.encode("utf-8")).hexdigest()
-            base_version_id = int(applied["version_id"]) if applied is not None else None
+            base_version_id = expected_base_vid if expected_base_vid > 0 else None
 
-            # 7. 保存提案（绝不触碰现役 skills_dir）
+            # 7. 在同一 BEGIN IMMEDIATE 写事务内二次校验基线与水位并原子保存提案
             proposal = SkillPatchProposal(
                 profile_key=profile.slug,
                 kind=kind,
@@ -2580,22 +3438,31 @@ class MCPServer:
                 model=model_tag,
                 prompt_hash=prompt_hash,
             )
-            version_id, _ = distill.save_proposal(conn, cfg, profile, proposal)
+            try:
+                version_id, _ = skill_store.save_proposal(
+                    conn,
+                    cfg,
+                    profile,
+                    proposal,
+                    verify_baseline=True,
+                    check_obs_watermark=True,
+                )
+            except ValueError as e:
+                raise _ToolCallError(str(e)) from e
 
         self._proposal_save_count += 1
+        clean_diff = active_ctx.sanitize_str(full_diff)
         diff_out = (
-            full_diff[: MAX_DIFF_CHARS - 30] + "\n...[diff 已截断]"
-            if len(full_diff) > MAX_DIFF_CHARS
-            else full_diff
+            clean_diff[: MAX_DIFF_CHARS - 30] + "\n...[diff 已截断]"
+            if len(clean_diff) > MAX_DIFF_CHARS
+            else clean_diff
         )
         return {
             "version_id": version_id,
             "kind": kind,
-            "summary": parsed_summary,
+            "summary": active_ctx.sanitize_str(parsed_summary),
             "diff": diff_out,
-            "apply_command": _build_apply_command(
-                self._effective_config_path(), profile.slug, version_id
-            ),
+            "apply_command": _build_apply_command(self._config_path, profile.slug, version_id),
             "notice": "提案已保存，未改动现役目录；需要用户本人在终端审阅后执行 apply_command。",
         }
 
@@ -2640,7 +3507,8 @@ class MCPServer:
         finally:
             conn.close()
 
-        return {"resources": _sanitize_outbound(resources_out, cfg)}
+        ctx = self._build_sanitize_context(cfg)
+        return {"resources": ctx.sanitize_obj(resources_out)}
 
     def _rpc_resources_read(self, params: dict[str, Any]) -> dict[str, Any]:
         uri = params.get("uri")
@@ -2653,14 +3521,19 @@ class MCPServer:
             )
         slug = m.group(1)
 
-        target = self._effective_config_path()
+        target = self._config_path
         if not target.is_file():
             raise _JsonRpcMethodError(-32002, "配置文件不存在，无法读取 Skill 资源")
         try:
             cfg = config.load(target)
         except ConfigError as e:
-            raise _JsonRpcMethodError(-32002, _sanitize_error_message(str(e))) from e
+            safe_detail = self._format_sanitized_config_error(target, e)
+            raise _JsonRpcMethodError(
+                -32002,
+                _sanitize_error_message(safe_detail, ctx=self._build_sanitize_context(None)),
+            ) from e
 
+        ctx = self._build_sanitize_context(cfg)
         prof = cfg.profiles.get(slug)
         if prof is None:
             raise _JsonRpcMethodError(-32002, f"找不到分组：{slug}")
@@ -2670,7 +3543,9 @@ class MCPServer:
         try:
             conn = db.connect_existing(cfg.db_path, readonly=True)
         except (FileNotFoundError, db.SchemaMismatch, sqlite3.Error) as e:
-            raise _JsonRpcMethodError(-32002, _sanitize_error_message(str(e), cfg)) from e
+            raise _JsonRpcMethodError(
+                -32002, _sanitize_error_message(str(e), cfg, ctx=ctx)
+            ) from e
 
         try:
             applied = db.latest_applied_skill(conn, slug)
@@ -2696,7 +3571,7 @@ class MCPServer:
         if skill_md is None:
             raise _JsonRpcMethodError(-32002, f"分组 {slug} 缺少可读的 SKILL.md")
 
-        safe_text = _sanitize_string_value(skill_md, cfg, allow_config_path=False)
+        safe_text = ctx.sanitize_str(skill_md, allow_config_path=False)
         return {
             "contents": [
                 {
@@ -2802,8 +3677,27 @@ def _write_audit_log(label: str, elapsed_ms: float, outcome: str) -> None:
         sys.stderr.flush()
 
 
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"不允许非有限 JSON 常量：{token}")
+
+
+def _is_valid_jsonrpc_id(value: Any) -> bool:
+    return value is None or (isinstance(value, (str, int)) and not isinstance(value, bool))
+
+
+def _sanitize_jsonrpc_id(value: Any) -> str | int | None:
+    if value is None:
+        return None
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value
+    return None
+
+
 def _write_frame(stdout: Any, payload: dict[str, Any], *, req_id: Any = None) -> bool:
     """序列化并写出一行 JSON-RPC 帧；遇到 BrokenPipeError 返回 False 触发优雅退出。"""
+    safe_req_id = _sanitize_jsonrpc_id(req_id)
     try:
         encoded = (
             json.dumps(
@@ -2814,14 +3708,19 @@ def _write_frame(stdout: Any, payload: dict[str, Any], *, req_id: Any = None) ->
             ).encode("utf-8")
             + b"\n"
         )
-    except (TypeError, ValueError, OverflowError):
+    except (TypeError, ValueError, OverflowError, RecursionError):
         fallback = {
             "jsonrpc": "2.0",
-            "id": req_id,
+            "id": safe_req_id,
             "error": {"code": -32603, "message": "响应序列化失败"},
         }
         encoded = (
-            json.dumps(fallback, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            json.dumps(
+                fallback,
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
             + b"\n"
         )
 
@@ -2836,7 +3735,7 @@ def _write_frame(stdout: Any, payload: dict[str, Any], *, req_id: Any = None) ->
 def _jsonrpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
     return {
         "jsonrpc": "2.0",
-        "id": req_id,
+        "id": _sanitize_jsonrpc_id(req_id),
         "error": {
             "code": code,
             "message": message,
@@ -2914,8 +3813,8 @@ def serve(
                 continue
 
             try:
-                msg = json.loads(line_text)
-            except ValueError:
+                msg = json.loads(line_text, parse_constant=_reject_non_finite)
+            except (ValueError, RecursionError):
                 elapsed = (time.perf_counter() - t0) * 1000.0
                 _write_audit_log("json_parse_error", elapsed, "err=-32700")
                 if not _write_frame(
@@ -2935,22 +3834,68 @@ def serve(
                     return 0
                 continue
 
-            # 缺少 "id" 的对象视为 JSON-RPC 通知，静默忽略不回复
-            if "id" not in msg:
+            has_id = "id" in msg
+            safe_id: str | int | None = None
+            if has_id:
+                raw_id = msg["id"]
+                if not _is_valid_jsonrpc_id(raw_id):
+                    elapsed = (time.perf_counter() - t0) * 1000.0
+                    _write_audit_log("invalid_jsonrpc_id", elapsed, "err=-32600")
+                    if not _write_frame(
+                        out_stream,
+                        _jsonrpc_error(None, -32600, "JSON-RPC id 类型不合法"),
+                    ):
+                        return 0
+                    continue
+                safe_id = raw_id
+
+            if msg.get("jsonrpc") != "2.0":
+                elapsed = (time.perf_counter() - t0) * 1000.0
+                _write_audit_log("invalid_jsonrpc", elapsed, "err=-32600")
+                if not _write_frame(
+                    out_stream,
+                    _jsonrpc_error(safe_id, -32600, "无效的 JSON-RPC 2.0 请求结构"),
+                    req_id=safe_id,
+                ):
+                    return 0
                 continue
 
-            # 含 "id" 但不含 "method" 的对象视为对端响应，静默忽略
-            if "method" not in msg:
+            has_method = "method" in msg
+            has_result = "result" in msg
+            has_error = "error" in msg
+
+            if not has_method and not has_result and not has_error:
+                elapsed = (time.perf_counter() - t0) * 1000.0
+                _write_audit_log("invalid_jsonrpc", elapsed, "err=-32600")
+                if not _write_frame(
+                    out_stream,
+                    _jsonrpc_error(safe_id, -32600, "无效的 JSON-RPC 2.0 请求结构"),
+                    req_id=safe_id,
+                ):
+                    return 0
                 continue
 
-            raw_id = msg["id"]
-            valid_id = raw_id is None or (
-                isinstance(raw_id, (str, int, float)) and not isinstance(raw_id, bool)
-            )
-            safe_id = raw_id if valid_id else None
+            if not has_method:
+                # 合法对端响应：含合法 id、无 method、且 result 与 error 恰居其一 -> 静默忽略
+                if has_id and (has_result ^ has_error):
+                    continue
+                elapsed = (time.perf_counter() - t0) * 1000.0
+                _write_audit_log("invalid_jsonrpc", elapsed, "err=-32600")
+                if not _write_frame(
+                    out_stream,
+                    _jsonrpc_error(safe_id, -32600, "无效的 JSON-RPC 2.0 响应或信封结构"),
+                    req_id=safe_id,
+                ):
+                    return 0
+                continue
+
             method = msg.get("method")
-
-            if msg.get("jsonrpc") != "2.0" or not isinstance(method, str) or not valid_id:
+            if (
+                has_result
+                or has_error
+                or not isinstance(method, str)
+                or not method.strip()
+            ):
                 elapsed = (time.perf_counter() - t0) * 1000.0
                 _write_audit_log("invalid_jsonrpc", elapsed, "err=-32600")
                 if not _write_frame(
@@ -2962,20 +3907,27 @@ def serve(
                 continue
 
             safe_method_label = method if method in _SUPPORTED_METHODS else "<unknown_method>"
-            raw_params = msg.get("params")
-            if raw_params is not None and not isinstance(raw_params, dict):
-                elapsed = (time.perf_counter() - t0) * 1000.0
-                _write_audit_log(safe_method_label, elapsed, "err=-32602")
-                if not _write_frame(
-                    out_stream,
-                    _jsonrpc_error(safe_id, -32602, "params 必须是 JSON 对象"),
-                    req_id=safe_id,
-                ):
-                    return 0
+            if "params" in msg:
+                raw_params = msg["params"]
+                if not isinstance(raw_params, dict):
+                    elapsed = (time.perf_counter() - t0) * 1000.0
+                    _write_audit_log(safe_method_label, elapsed, "err=-32602")
+                    if not _write_frame(
+                        out_stream,
+                        _jsonrpc_error(safe_id, -32602, "params 必须是 JSON 对象"),
+                        req_id=safe_id,
+                    ):
+                        return 0
+                    continue
+            else:
+                raw_params = {}
+
+            # 合法通知：不含 "id" 键且通过 jsonrpc=="2.0"、method 与可选 params 校验 -> 静默忽略
+            if not has_id:
                 continue
 
             try:
-                result_obj, audit_tag = server.handle_request(method, raw_params or {})
+                result_obj, audit_tag = server.handle_request(method, raw_params)
             except _JsonRpcMethodError as e:
                 elapsed = (time.perf_counter() - t0) * 1000.0
                 _write_audit_log(safe_method_label, elapsed, f"err={e.code}")

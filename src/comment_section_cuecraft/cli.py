@@ -7,24 +7,12 @@ import contextlib
 import sqlite3
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import (
-    __version__,
-    collect,
-    config,
-    db,
-    distill,
-    drafter,
-    mcp_config,
-    mcp_server,
-    runner,
-    vision,
-    workbench,
-)
+from . import __version__, config, db
 from .errors import (
     BrowserError,
     CuecraftError,
@@ -36,10 +24,8 @@ from .errors import (
     RiskControl,
     ToolMissing,
 )
-from .integrations.social_listening import build_knowledge_provider
-from .llm_client import LLMClient
 from .models import PLATFORMS, Cue, CueImage, CueRef
-from .sources import manual, xiaohongshu
+from .sources import manual
 
 
 def _format_ts(ts: int) -> str:
@@ -71,7 +57,9 @@ def _persist_cooldown(
     db.set_cooldown(conn, platform, until, reason, run_id=None)
 
 
-def build_workbench_draft_callback() -> workbench.DraftCallback:
+def build_workbench_draft_callback() -> (
+    Callable[[config.Config, sqlite3.Connection, str, str, str], dict[str, Any]]
+):
     """构造传给本机工作台的阶段 2 在线起草回调（严格遵守阶段 1 双重硬拦截）。"""
 
     def _draft_callback(
@@ -81,6 +69,10 @@ def build_workbench_draft_callback() -> workbench.DraftCallback:
         platform: str,
         note_id: str,
     ) -> dict[str, Any]:
+        from . import drafter, workbench
+        from .integrations.social_listening import build_knowledge_provider
+        from .llm_client import LLMClient
+
         prof = cb_cfg.resolve_profile(profile_slug)
         stage2_drafter = drafter.Stage2Drafter(LLMClient(cb_cfg.llm))
         knowledge = build_knowledge_provider(cb_cfg)
@@ -102,6 +94,8 @@ def build_workbench_draft_callback() -> workbench.DraftCallback:
 
 
 def _build_parser() -> argparse.ArgumentParser:
+    from . import mcp_config
+
     p = argparse.ArgumentParser(
         prog="cuecraft",
         description="社媒评论区专业答疑与回复风格蒸馏工作台",
@@ -355,6 +349,9 @@ def _cmd_status(cfg: config.Config) -> int:
 
 
 def _cmd_login(cfg: config.Config, args: argparse.Namespace) -> int:
+    from . import runner
+    from .sources import xiaohongshu
+
     platform = str(args.platform or "").strip().lower()
     if platform != "xiaohongshu":
         print(
@@ -398,6 +395,8 @@ def _cmd_login(cfg: config.Config, args: argparse.Namespace) -> int:
 
 
 def _cmd_fetch(cfg: config.Config, args: argparse.Namespace) -> int:
+    from . import collect, runner, vision
+
     if args.limit is not None and args.limit <= 0:
         print("参数错误：--limit 必须为正整数。", file=sys.stderr)
         return 2
@@ -510,6 +509,8 @@ def _cmd_import_cue(cfg: config.Config, args: argparse.Namespace) -> int:
 
 
 def _cmd_read_images(cfg: config.Config, args: argparse.Namespace) -> int:
+    from . import runner, vision
+
     if args.limit <= 0:
         print("参数错误：--limit 必须为正整数。", file=sys.stderr)
         return 2
@@ -639,6 +640,8 @@ def _cmd_read_images(cfg: config.Config, args: argparse.Namespace) -> int:
 
 
 def _cmd_ui(cfg: config.Config, args: argparse.Namespace) -> int:
+    from . import workbench
+
     if args.port is not None and not (0 <= args.port <= 65535):
         print("参数错误：--port 必须在 0 到 65535 之间。", file=sys.stderr)
         return 2
@@ -651,6 +654,8 @@ def _cmd_ui(cfg: config.Config, args: argparse.Namespace) -> int:
 
 
 def _apply_skill_version(cfg: config.Config, profile_arg: str, version_id: int) -> int:
+    from . import distill, runner
+
     if version_id <= 0:
         print("参数错误：提案版本号必须为正整数。", file=sys.stderr)
         return 2
@@ -678,6 +683,9 @@ def _cmd_apply_skill(cfg: config.Config, args: argparse.Namespace) -> int:
 def _cmd_distill(cfg: config.Config, args: argparse.Namespace) -> int:
     if args.apply_version is not None:
         return _apply_skill_version(cfg, args.profile, int(args.apply_version))
+
+    from . import distill, runner
+    from .llm_client import LLMClient
 
     if args.limit <= 0:
         print("参数错误：--limit 必须为正整数。", file=sys.stderr)
@@ -749,6 +757,8 @@ def _cmd_distill(cfg: config.Config, args: argparse.Namespace) -> int:
 
 
 def _cmd_rollback_skill(cfg: config.Config, args: argparse.Namespace) -> int:
+    from . import distill
+
     profile = cfg.resolve_profile(args.profile)
     with _open_db(cfg) as conn:
         try:
@@ -762,6 +772,10 @@ def _cmd_rollback_skill(cfg: config.Config, args: argparse.Namespace) -> int:
 
 
 def _cmd_draft(cfg: config.Config, args: argparse.Namespace) -> int:
+    from . import distill, drafter, runner
+    from .integrations.social_listening import build_knowledge_provider
+    from .llm_client import LLMClient
+
     if args.limit <= 0:
         print("参数错误：--limit 必须为正整数。", file=sys.stderr)
         return 2
@@ -903,6 +917,8 @@ def _cmd_draft(cfg: config.Config, args: argparse.Namespace) -> int:
 
 
 def _cmd_verify_visibility(cfg: config.Config, args: argparse.Namespace) -> int:
+    from . import collect, runner
+
     if args.limit <= 0:
         print("参数错误：--limit 必须为正整数。", file=sys.stderr)
         return 2
@@ -1056,6 +1072,8 @@ def _cmd_clear_cooldown(cfg: config.Config, args: argparse.Namespace) -> int:
 
 
 def _cmd_mcp_config(args: argparse.Namespace) -> int:
+    from . import mcp_config
+
     target = (args.config if args.config is not None else config.config_path()).expanduser()
     try:
         rendered = mcp_config.render_mcp_config(
@@ -1080,6 +1098,8 @@ def _cmd_mcp_config(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.cmd == "mcp":
+        from . import mcp_server
+
         mcp_argv: list[str] = ["--mode", str(args.mode)]
         if args.config is not None:
             mcp_argv.extend(["--config", str(args.config)])
