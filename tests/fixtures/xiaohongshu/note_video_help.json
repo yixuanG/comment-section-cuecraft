@@ -1,0 +1,31 @@
+{
+  "note": {
+    "noteId": "691000000000000000000002",
+    "xsecToken": "AB_TOKEN_VIDEO_2",
+    "type": "video",
+    "title": "在职考编每天只有2小时怎么规划",
+    "desc": "上班太累了，行测刷题速度提不上去，申论大作文也没思路，求上岸前辈指路 #考编[话题]#",
+    "time": 1796560000000,
+    "user": {
+      "userId": "5f1000000000000000000002",
+      "nickname": "示例在职考生"
+    },
+    "interactInfo": {
+      "commentCount": "5",
+      "likedCount": "12"
+    },
+    "tagList": [
+      { "id": "t3", "name": "考编", "type": "topic" }
+    ],
+    "imageList": [
+      {
+        "urlDefault": "https://sns-webpic-qc.xhscdn.com/example/video_cover.webp"
+      }
+    ]
+  },
+  "comments": {
+    "list": [],
+    "cursor": "",
+    "hasMore": false
+  }
+}

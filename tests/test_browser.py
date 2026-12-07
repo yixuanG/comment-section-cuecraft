@@ -1,0 +1,158 @@
+"""纯标准库 CDP 浏览器驱动单元测试（不启动真实浏览器）。"""
+
+from __future__ import annotations
+
+import base64
+import json
+from typing import Any
+
+import pytest
+
+from comment_section_cuecraft import browser
+from comment_section_cuecraft.errors import BrowserError, ToolMissing
+
+
+class _FakeWS:
+    def __init__(self, events: list[dict[str, Any]], bodies: dict[str, str] | None = None) -> None:
+        self.sent: list[dict[str, Any]] = []
+        self._queue: list[str] = [json.dumps(e) for e in events]
+        self._bodies = bodies or {}
+
+    def send(self, text: str) -> None:
+        msg = json.loads(text)
+        self.sent.append(msg)
+        mid = msg.get("id")
+        method = msg.get("method")
+        if mid == 0:
+            return
+        if method == "Network.getResponseBody":
+            rid = (msg.get("params") or {}).get("requestId", "")
+            body = self._bodies.get(rid, "")
+            self._queue.insert(
+                0,
+                json.dumps(
+                    {
+                        "id": mid,
+                        "result": {
+                            "body": base64.b64encode(body.encode("utf-8")).decode("ascii"),
+                            "base64Encoded": True,
+                        },
+                    }
+                ),
+            )
+        elif method == "Runtime.evaluate":
+            expr = (msg.get("params") or {}).get("expression", "")
+            val = "https://www.xiaohongshu.com/search_result" if expr == "location.href" else "null"
+            self._queue.insert(0, json.dumps({"id": mid, "result": {"result": {"value": val}}}))
+        else:
+            self._queue.insert(0, json.dumps({"id": mid, "result": {}}))
+
+    def recv(self, timeout: float) -> str | None:
+        if self._queue:
+            return self._queue.pop(0)
+        return None
+
+    def close(self) -> None:
+        pass
+
+
+def test_find_browser_rejects_missing_configured_path(tmp_path) -> None:
+    missing = tmp_path / "does-not-exist-chrome"
+    with pytest.raises(ToolMissing, match="不存在"):
+        browser.find_browser(str(missing))
+
+
+def test_page_responses_verify_superseded_and_clear() -> None:
+    events = [
+        {
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "r1",
+                "request": {"url": "https://edith.xiaohongshu.com/api/sns/web/v1/search/notes?p=1"},
+            },
+        },
+        {
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": "r1",
+                "response": {"status": 200, "headers": {}},
+            },
+        },
+        {"method": "Network.loadingFinished", "params": {"requestId": "r1"}},
+        {
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "r2",
+                "request": {"url": "https://edith.xiaohongshu.com/api/sns/web/v1/search/notes?p=2"},
+            },
+        },
+        {
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": "r2",
+                "response": {"status": 461, "headers": {"VerifyType": "102"}},
+            },
+        },
+        {"method": "Network.loadingFinished", "params": {"requestId": "r2"}},
+    ]
+    ws = _FakeWS(
+        events,
+        bodies={
+            "r1": json.dumps({"code": 0, "data": {"items": [{"id": "old"}]}}),
+            "r2": json.dumps({"code": 300017, "msg": "verify"}),
+        },
+    )
+    page = browser.Page(ws)  # type: ignore[arg-type]
+    # 排干事件到 Page 缓存
+    page.wait(0.05)
+    got = page.responses("/search/notes", settle=0.0)
+    assert len(got) == 2
+    assert got[0]["superseded"] is True
+    assert got[1]["verify"] == "102"
+    assert got[1]["status"] == 461
+
+
+def test_page_clear_responses_drops_pre_filter_batch() -> None:
+    events = [
+        {
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "pre",
+                "request": {"url": "https://edith.xiaohongshu.com/api/sns/web/v1/search/notes"},
+            },
+        },
+        {
+            "method": "Network.responseReceived",
+            "params": {"requestId": "pre", "response": {"status": 200, "headers": {}}},
+        },
+        {"method": "Network.loadingFinished", "params": {"requestId": "pre"}},
+    ]
+    ws = _FakeWS(events, bodies={"pre": json.dumps({"code": 0, "data": {"items": [{"id": "1"}]}})})
+    page = browser.Page(ws)  # type: ignore[arg-type]
+    page.wait(0.05)
+    page.clear_responses("/search/notes")
+    assert page.responses("/search/notes", settle=0.0) == []
+
+
+def test_page_evaluate_raises_browser_error_on_exception() -> None:
+    class _ErrWS(_FakeWS):
+        def send(self, text: str) -> None:
+            msg = json.loads(text)
+            if msg.get("method") == "Runtime.evaluate":
+                self._queue.insert(
+                    0,
+                    json.dumps(
+                        {
+                            "id": msg["id"],
+                            "result": {
+                                "exceptionDetails": {"exception": {"description": "ReferenceError"}}
+                            },
+                        }
+                    ),
+                )
+            else:
+                super().send(text)
+
+    page = browser.Page(_ErrWS([]))  # type: ignore[arg-type]
+    with pytest.raises(BrowserError, match="ReferenceError"):
+        page.evaluate("broken()")

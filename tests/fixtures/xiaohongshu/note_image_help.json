@@ -1,0 +1,72 @@
+{
+  "note": {
+    "noteId": "691000000000000000000001",
+    "xsecToken": "AB_TOKEN_IMAGE_1",
+    "type": "normal",
+    "title": "求助！！",
+    "desc": "这两个课程上课模式大概是什么样子的？\n想要简单一点的，想问一下是背诵偏多还是计算，或者是这两个课程有没有哪个更推荐？ #新加坡留学[话题]# #择校求助[话题]#",
+    "time": 1796550000000,
+    "lastUpdateTime": 1796550000000,
+    "user": {
+      "userId": "5f1000000000000000000001",
+      "nickname": "示例求助同学"
+    },
+    "interactInfo": {
+      "commentCount": "3",
+      "likedCount": "1",
+      "collectedCount": "0",
+      "shareCount": "0"
+    },
+    "tagList": [
+      { "id": "t1", "name": "新加坡留学", "type": "topic" },
+      { "id": "t2", "name": "择校求助", "type": "topic" }
+    ],
+    "imageList": [
+      {
+        "urlDefault": "http://sns-webpic-qc.xhscdn.com/example/cover_0.webp",
+        "urlPre": "http://sns-webpic-qc.xhscdn.com/example/cover_0_pre.webp",
+        "infoList": [
+          { "imageScene": "WB_PRV", "url": "http://sns-webpic-qc.xhscdn.com/example/cover_0_prv.webp" },
+          { "imageScene": "WB_DFT", "url": "http://sns-webpic-qc.xhscdn.com/example/cover_0_dft.webp" }
+        ]
+      },
+      {
+        "urlDefault": "https://sns-webpic-qc.xhscdn.com/example/slide_1.webp"
+      }
+    ]
+  },
+  "comments": {
+    "list": [
+      {
+        "id": "69100000000000000c000001",
+        "noteId": "691000000000000000000001",
+        "content": "最简单就是dms",
+        "likeCount": "1",
+        "createTime": 1796553600000,
+        "userInfo": {
+          "userId": "5f1000000000000000000009",
+          "nickname": "热心网友A"
+        },
+        "subCommentCount": "1",
+        "subComments": [
+          {
+            "id": "69100000000000000c000002",
+            "noteId": "691000000000000000000001",
+            "content": "谢谢！dms 会不会很难申本科？",
+            "likeCount": "0",
+            "createTime": 1796557200000,
+            "userInfo": {
+              "userId": "5f1000000000000000000001",
+              "nickname": "示例求助同学"
+            },
+            "targetComment": {
+              "id": "69100000000000000c000001"
+            }
+          }
+        ]
+      }
+    ],
+    "cursor": "",
+    "hasMore": false
+  }
+}

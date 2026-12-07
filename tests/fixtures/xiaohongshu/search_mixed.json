@@ -1,0 +1,48 @@
+{
+  "data": {
+    "has_more": true,
+    "items": [
+      {
+        "id": "691000000000000000000001",
+        "model_type": "note",
+        "xsec_token": "AB_TOKEN_IMAGE_1",
+        "note_card": {
+          "type": "normal",
+          "display_title": "求助！！这两个课程上课模式大概是什么样子的？",
+          "user": {
+            "user_id": "5f1000000000000000000001",
+            "nickname": "示例求助同学"
+          },
+          "interact_info": {
+            "liked_count": "1",
+            "comment_count": "3"
+          }
+        }
+      },
+      {
+        "id": "hot_query_widget_1",
+        "model_type": "hot_query",
+        "hot_query": {
+          "title": "猜你想搜"
+        }
+      },
+      {
+        "id": "691000000000000000000002",
+        "model_type": "note",
+        "xsec_token": "AB_TOKEN_VIDEO_2",
+        "note_card": {
+          "type": "video",
+          "display_title": "在职考编每天只有2小时怎么规划",
+          "user": {
+            "user_id": "5f1000000000000000000002",
+            "nickname": "示例在职考生"
+          },
+          "interact_info": {
+            "liked_count": "12",
+            "comment_count": "5"
+          }
+        }
+      }
+    ]
+  }
+}
