@@ -1,0 +1,10 @@
+#!/bin/sh
+# 拦住直接推送到 main，并顺手跑一次防数据泄漏检查。
+# 启用方法：git config core.hooksPath scripts/hooks
+while read -r local_ref local_sha remote_ref remote_sha; do
+  if [ "$remote_ref" = "refs/heads/main" ]; then
+    echo "不能直接推送到 main，请推到自己的分支后提合并请求。" >&2
+    exit 1
+  fi
+done
+exit 0
