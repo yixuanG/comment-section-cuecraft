@@ -4040,12 +4040,12 @@ def test_r2_b1_budget_no_assert_oversized_key_and_protected_field_under_optimize
     assert len(txt) <= 24000
     assert json.loads(txt) == resps[1]["result"]["structuredContent"]
 
-    env = dict(os.environ)
-    env["PYTHONOPTIMIZE"] = "1"
     raw_in = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in reqs)
+    # 注意：-I 会忽略 PYTHONOPTIMIZE 环境变量，必须显式传入 -O 才能真实测试断言被剥离后的行为
     proc = subprocess.run(
         [
             sys.executable,
+            "-O",
             "-I",
             "-m",
             "comment_section_cuecraft.mcp_server",
@@ -4057,7 +4057,6 @@ def test_r2_b1_budget_no_assert_oversized_key_and_protected_field_under_optimize
         input=raw_in,
         capture_output=True,
         text=True,
-        env=env,
         timeout=20,
         check=True,
     )
@@ -4246,12 +4245,23 @@ def test_r2_b4_png_invalid_ihdr_bit_depth_and_bad_idat_zlib_rejected(
     )
     # 4. 合法 1x1 RGB PNG 对照
     good_png = _make_png_bytes(1, 1)
+    # 5. 合法 5000x5000 RGB PNG（压缩体积 <100 KiB，解压约 75 MB，必须正常通过）
+    big_valid_ihdr = struct.pack(">IIBBBBB", 5000, 5000, 8, 2, 0, 0, 0)
+    big_valid_raw = (b"\x00" + (b"\x00" * (5000 * 3))) * 5000
+    big_valid_png = (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", big_valid_ihdr)
+        + _png_chunk(b"IDAT", zlib.compress(big_valid_raw, level=6))
+        + _png_chunk(b"IEND", b"")
+    )
+    assert len(big_valid_png) < 2 * 1024 * 1024
 
     samples = [
         (0, bad_depth_png, "非法位深兜底OCR"),
         (1, no_plte_png, "缺PLTE兜底OCR"),
         (2, bad_zlib_png, "坏ZLIB兜底OCR"),
         (3, good_png, "正常1x1图片OCR"),
+        (4, big_valid_png, "正常5000x5000图片OCR"),
     ]
     conn = db.connect(cfg.db_path)
     try:
@@ -4314,6 +4324,11 @@ def test_r2_b4_png_invalid_ihdr_bit_depth_and_bad_idat_zlib_rejected(
     ok_r = resps[4]["result"]
     assert not ok_r.get("isError")
     assert ok_r["content"][1]["type"] == "image"
+    big_r = resps[5]["result"]
+    assert not big_r.get("isError")
+    assert big_r["content"][1]["type"] == "image"
+    big_meta = json.loads(big_r["content"][0]["text"])
+    assert big_meta["width"] == 5000 and big_meta["height"] == 5000
 
 
 def test_r2_b5_lone_surrogate_jsonrpc_id_rejected_and_session_recovers(

@@ -1196,7 +1196,34 @@ _PNG_VALID_DEPTHS: dict[int, frozenset[int]] = {
     6: frozenset({8, 16}),
 }
 _PNG_CHANNELS: dict[int, int] = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
-_PNG_MAX_ZLIB_CHECK_BYTES = 64 * 1024 * 1024
+_PNG_ADAM7_PASSES: tuple[tuple[int, int, int, int], ...] = (
+    (0, 8, 0, 8),
+    (4, 8, 0, 8),
+    (0, 4, 4, 8),
+    (2, 4, 0, 4),
+    (0, 2, 2, 4),
+    (1, 2, 0, 2),
+    (0, 1, 1, 2),
+)
+_PNG_ZLIB_SLICE_BYTES = 1024 * 1024
+
+
+def _png_expected_raw_bytes(
+    width: int,
+    height: int,
+    channels: int,
+    bit_depth: int,
+    interlace: int,
+) -> int:
+    if interlace == 0:
+        return height * (1 + (width * channels * bit_depth + 7) // 8)
+    total = 0
+    for x0, dx, y0, dy in _PNG_ADAM7_PASSES:
+        pw = (width - x0 + dx - 1) // dx
+        ph = (height - y0 + dy - 1) // dy
+        if pw > 0 and ph > 0:
+            total += ph * (1 + (pw * channels * bit_depth + 7) // 8)
+    return total
 
 
 def _validate_png_container(data: bytes) -> tuple[int, int] | None:
@@ -1209,6 +1236,8 @@ def _validate_png_container(data: bytes) -> tuple[int, int] | None:
     bit_depth = 0
     color_type = -1
     interlace = -1
+    expected_raw = 0
+    check_full_idat = False
     has_plte = False
     has_idat = False
     idat_ended = False
@@ -1252,6 +1281,11 @@ def _validate_png_container(data: bytes) -> tuple[int, int] | None:
                 return None
             if comp_method != 0 or filter_method != 0 or interlace not in (0, 1):
                 return None
+            if width < MAX_IMAGE_DIMENSION and height < MAX_IMAGE_DIMENSION:
+                expected_raw = _png_expected_raw_bytes(
+                    width, height, _PNG_CHANNELS[color_type], bit_depth, interlace
+                )
+                check_full_idat = True
         else:
             if chunk_type == b"IHDR":
                 return None
@@ -1271,20 +1305,26 @@ def _validate_png_container(data: bytes) -> tuple[int, int] | None:
                     return None
                 if chunk_len > 0:
                     has_idat = True
-                    try:
-                        out = decompressor.decompress(chunk_data, 65536)
-                        total_decompressed += len(out)
-                        while decompressor.unconsumed_tail:
-                            if total_decompressed > _PNG_MAX_ZLIB_CHECK_BYTES:
-                                return None
-                            out = decompressor.decompress(decompressor.unconsumed_tail, 65536)
+                    if check_full_idat:
+                        if decompressor.eof:
+                            return None
+                        try:
+                            out = decompressor.decompress(chunk_data, _PNG_ZLIB_SLICE_BYTES)
                             total_decompressed += len(out)
-                            if not out:
-                                break
-                    except zlib.error:
-                        return None
-                    if total_decompressed > _PNG_MAX_ZLIB_CHECK_BYTES:
-                        return None
+                            while decompressor.unconsumed_tail:
+                                if total_decompressed > expected_raw:
+                                    return None
+                                out = decompressor.decompress(
+                                    decompressor.unconsumed_tail,
+                                    _PNG_ZLIB_SLICE_BYTES,
+                                )
+                                total_decompressed += len(out)
+                                if not out:
+                                    break
+                        except zlib.error:
+                            return None
+                        if total_decompressed > expected_raw or decompressor.unused_data:
+                            return None
             elif chunk_type == b"IEND":
                 if chunk_len != 0:
                     return None
@@ -1300,17 +1340,13 @@ def _validate_png_container(data: bytes) -> tuple[int, int] | None:
         return None
     if color_type == 3 and not has_plte:
         return None
-    try:
-        tail = decompressor.flush(65536)
-        total_decompressed += len(tail)
-    except zlib.error:
-        return None
-    if not decompressor.eof or total_decompressed <= 0:
-        return None
-    if width < MAX_IMAGE_DIMENSION and height < MAX_IMAGE_DIMENSION and interlace == 0:
-        channels = _PNG_CHANNELS[color_type]
-        expected_raw = height * (1 + (width * channels * bit_depth + 7) // 8)
-        if expected_raw <= _PNG_MAX_ZLIB_CHECK_BYTES and total_decompressed != expected_raw:
+    if check_full_idat:
+        try:
+            tail = decompressor.flush(_PNG_ZLIB_SLICE_BYTES)
+            total_decompressed += len(tail)
+        except zlib.error:
+            return None
+        if not decompressor.eof or decompressor.unused_data or total_decompressed != expected_raw:
             return None
     return int(width), int(height)
 
