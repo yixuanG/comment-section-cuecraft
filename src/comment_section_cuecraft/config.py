@@ -80,6 +80,9 @@ def config_path() -> Path:
     env = os.environ.get("CUECRAFT_CONFIG")
     if env:
         return Path(env).expanduser()
+    default = DEFAULT_CONFIG_PATH.expanduser()
+    if default.is_file():
+        return default
     roots: list[Path] = []
     for root in (Path.cwd(), REPO_ROOT):
         resolved = root.resolve()
@@ -90,7 +93,7 @@ def config_path() -> Path:
             candidate = root / rel
             if candidate.is_file():
                 return candidate
-    return DEFAULT_CONFIG_PATH.expanduser()
+    return default
 
 
 def load(path: Path | None = None) -> Config:
@@ -123,10 +126,16 @@ def load(path: Path | None = None) -> Config:
             raise ConfigError(f"{target} 的 [social_listening] 里 mcp_command 应该是列表")
         sl_raw["mcp_command"] = tuple(str(x) for x in sl_raw["mcp_command"])
 
+    limits = _section(Limits, raw.get("limits"), "limits", target)
+    if limits.delay_min_seconds < 0 or limits.delay_max_seconds < limits.delay_min_seconds:
+        raise ConfigError(f"{target} 的 [limits] 间隔设置不对：需要 0 <= delay_min <= delay_max")
+    if limits.comments_top_n < 0 or limits.max_notes_per_keyword <= 0:
+        raise ConfigError(f"{target} 的 [limits] 数量上限不对")
+
     return Config(
         data_dir=data_dir,
         skills_dir=skills_dir,
-        limits=_section(Limits, raw.get("limits"), "limits", target),
+        limits=limits,
         browser=_section(Browser, raw.get("browser"), "browser", target),
         llm=_section(LLM, raw.get("llm"), "llm", target),
         social_listening=_section(

@@ -71,6 +71,16 @@ def test_defuse_and_json_extract() -> None:
     with pytest.raises(LLMOutputError):
         extract_json_object('{"a": 1} {"b": 2}')
 
+    nested = '说明：{不是合法json}\n{"summary": "ok", "refs": {"a.md": "内容"}}'
+    assert extract_json_object(nested) == {"summary": "ok", "refs": {"a.md": "内容"}}
+
+
+def test_llm_client_dedups_same_primary_and_fallback() -> None:
+    client = LLMClient(
+        LLM(base_url="http://127.0.0.1:9999/v1", model="same-m", fallback_model="same-m")
+    )
+    assert client._models() == ["same-m"]
+
 
 class _FakeResp:
     def __init__(self, payload: dict[str, Any]) -> None:

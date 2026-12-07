@@ -90,7 +90,7 @@ class LLMClient:
         self._sleep = sleep
         self._clock = clock
         self._opener = opener or urllib.request.urlopen
-        self._primary_resting_until = 0.0
+        self._resting_until: dict[str, float] = {}
         self._last_request: float | None = None
 
     def is_configured(self, *, vision: bool = False) -> bool:
@@ -109,9 +109,11 @@ class LLMClient:
                 "尚未配置大模型。请在配置文件的 [llm] 中填写 base_url 和 model"
                 "（任意 OpenAI 兼容接口）。"
             )
-        if fallback and fallback != primary and self._clock() < self._primary_resting_until:
+        if not fallback or fallback == primary:
+            return [primary]
+        if self._clock() < self._resting_until.get(primary, 0.0):
             return [fallback, primary]
-        return [m for m in (primary, fallback) if m and (m == primary or m != primary)]
+        return [primary, fallback]
 
     def _post(
         self,
@@ -188,7 +190,6 @@ class LLMClient:
     ) -> Completion:
         """发送一次补全请求：瞬时错误重试一次，仍失败则切备用模型。"""
         models = self._models(vision=vision)
-        primary = models[0]
         outcomes: list[str] = []
         last: Exception | None = None
         for model in models:
@@ -202,8 +203,7 @@ class LLMClient:
                         self._sleep(2.0)
                         continue
                     outcomes.append("busy")
-                    if model == primary:
-                        self._primary_resting_until = self._clock() + COOLDOWN_SECONDS
+                    self._resting_until[model] = self._clock() + COOLDOWN_SECONDS
                 except _ModelMissing as e:
                     last = e
                     outcomes.append("missing")

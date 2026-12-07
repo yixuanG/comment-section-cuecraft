@@ -134,6 +134,39 @@ def test_page_clear_responses_drops_pre_filter_batch() -> None:
     assert page.responses("/search/notes", settle=0.0) == []
 
 
+def test_page_clear_responses_marks_inflight_as_pre_cutoff() -> None:
+    events = [
+        {
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "inflight",
+                "request": {"url": "https://edith.xiaohongshu.com/api/sns/web/v1/search/notes"},
+            },
+        },
+    ]
+    ws = _FakeWS(
+        events,
+        bodies={"inflight": json.dumps({"code": 0, "data": {"items": [{"id": "old"}]}})},
+    )
+    page = browser.Page(ws)  # type: ignore[arg-type]
+    page.clear_responses("/search/notes")
+    # 筛选前发出的在途请求在 clear_responses 之后才返回
+    ws._queue.extend(
+        [
+            json.dumps(
+                {
+                    "method": "Network.responseReceived",
+                    "params": {"requestId": "inflight", "response": {"status": 200, "headers": {}}},
+                }
+            ),
+            json.dumps({"method": "Network.loadingFinished", "params": {"requestId": "inflight"}}),
+        ]
+    )
+    page.wait(0.05)
+    got = page.responses("/search/notes", settle=0.0)
+    assert len(got) == 1 and got[0]["pre_cutoff"] is True
+
+
 def test_page_evaluate_raises_browser_error_on_exception() -> None:
     class _ErrWS(_FakeWS):
         def send(self, text: str) -> None:

@@ -264,17 +264,23 @@ class Page:
             self._on_event(json.loads(raw))
 
     def clear_responses(self, part: str = "") -> None:
-        """清空已捕获的历史接口响应（例如点击筛选前清掉首屏综合结果）。"""
+        """清空已捕获的历史接口响应，并把此刻仍在途的旧请求标为 pre_cutoff。"""
         self._drain_pending()
         if not part:
-            self._requests.clear()
-            self._finished.clear()
+            for rid in list(self._finished):
+                self._finished.remove(rid)
+                self._requests.pop(rid, None)
+            for info in self._requests.values():
+                info["pre_cutoff"] = True
             return
         for rid in list(self._finished):
             info = self._requests.get(rid)
             if info is not None and part in info["url"]:
                 self._finished.remove(rid)
                 self._requests.pop(rid, None)
+        for info in self._requests.values():
+            if part in info["url"]:
+                info["pre_cutoff"] = True
 
     def _on_event(self, msg: dict[str, Any]) -> None:
         method, p = msg.get("method"), msg.get("params") or {}
@@ -372,7 +378,7 @@ class Page:
             except (BrowserError, ValueError):
                 pass
             item = {"url": info["url"], "status": info["status"], "json": body}
-            for extra in ("verify", "canceled"):
+            for extra in ("verify", "canceled", "pre_cutoff"):
                 if info.get(extra):
                     item[extra] = info[extra]
             if info["sent"] < self._newest.get(info["endpoint"], 0):
