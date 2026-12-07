@@ -30,6 +30,7 @@ import stat
 import struct
 import sys
 import time
+import tomllib
 import uuid
 import zlib
 from collections.abc import Callable, Sequence
@@ -110,9 +111,16 @@ _PATH_RIGHT_BOUNDARY = (
     rf"(?=$|[{_PATH_BOUNDARY_CHARS}]|\.(?=$|[{_PATH_BOUNDARY_CHARS}]))"
 )
 _RAW_ABS_PATH_FALLBACK_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])"
-    r"/(?:private/(?:var|tmp|etc)|var|tmp|etc|Users|home|opt|Volumes)"
-    r"(?:/[^\s'\"`()\[\]{}<>（）【】，。；：！？]+)*"
+    r"(?<![A-Za-z0-9_.:/~>-])"
+    r"(?:"
+    r"/(?:[A-Za-z0-9._-]+)(?:/[^\s'\"`()\[\]{}<>（）【】，。；：！？/]+)+"
+    r"|/(?:private|var|tmp|etc|Users|home|opt|Volumes|Library|Applications|System|root|mnt|srv|data)"
+    r"(?:/[^\s'\"`()\[\]{}<>（）【】，。；：！？]+)?"
+    r"|[A-Za-z]:\\[^\s'\"`()\[\]{}<>（）【】，。；：！？]+"
+    r")"
+)
+_PAREN_ABS_PATH_RE = re.compile(
+    r"([（(])(?:/[^()（）\n]+|[A-Za-z]:\\[^()（）\n]+)([）)])"
 )
 
 _SENSITIVE_KEYS = frozenset(
@@ -1095,6 +1103,8 @@ class _SanitizeContext:
                 s = self._full_path_re.sub(
                     lambda m: self._full_path_map[m.group(0)], s
                 )
+        if _has_lone_surrogate(s):
+            s = s.encode("utf-8", errors="replace").decode("utf-8")
         return s
 
     def sanitize_obj(self, obj: Any, *, _parent_key: str = "") -> Any:
@@ -1157,6 +1167,8 @@ def _sanitize_error_message(
 ) -> str:
     active_ctx = ctx if ctx is not None else _SanitizeContext(cfg, config_path=config_path)
     cleaned = active_ctx.sanitize_str(str(message or "").strip(), allow_config_path=False)
+    cleaned = _PAREN_ABS_PATH_RE.sub(r"\1<path>\2", cleaned)
+    cleaned = _RAW_ABS_PATH_FALLBACK_RE.sub("<path>", cleaned)
     if not cleaned:
         cleaned = "请求处理失败"
     if len(cleaned) > 500:
@@ -1176,6 +1188,17 @@ def _detect_image_magic_mime(data: bytes) -> str | None:
     return None
 
 
+_PNG_VALID_DEPTHS: dict[int, frozenset[int]] = {
+    0: frozenset({1, 2, 4, 8, 16}),
+    2: frozenset({8, 16}),
+    3: frozenset({1, 2, 4, 8}),
+    4: frozenset({8, 16}),
+    6: frozenset({8, 16}),
+}
+_PNG_CHANNELS: dict[int, int] = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+_PNG_MAX_ZLIB_CHECK_BYTES = 64 * 1024 * 1024
+
+
 def _validate_png_container(data: bytes) -> tuple[int, int] | None:
     if len(data) < 33 or not data.startswith(b"\x89PNG\r\n\x1a\n"):
         return None
@@ -1183,8 +1206,15 @@ def _validate_png_container(data: bytes) -> tuple[int, int] | None:
     chunk_idx = 0
     width = 0
     height = 0
+    bit_depth = 0
+    color_type = -1
+    interlace = -1
+    has_plte = False
     has_idat = False
+    idat_ended = False
     saw_iend = False
+    decompressor = zlib.decompressobj()
+    total_decompressed = 0
 
     while pos < len(data):
         if saw_iend or pos + 12 > len(data):
@@ -1206,24 +1236,82 @@ def _validate_png_container(data: bytes) -> tuple[int, int] | None:
         if chunk_idx == 0:
             if chunk_type != b"IHDR" or chunk_len != 13:
                 return None
-            width, height = struct.unpack(">II", chunk_data[:8])
-            if width <= 0 or height <= 0:
+            (
+                width,
+                height,
+                bit_depth,
+                color_type,
+                comp_method,
+                filter_method,
+                interlace,
+            ) = struct.unpack(">IIBBBBB", chunk_data)
+            if width <= 0 or height <= 0 or width > 0x7FFFFFFF or height > 0x7FFFFFFF:
+                return None
+            valid_depths = _PNG_VALID_DEPTHS.get(color_type)
+            if valid_depths is None or bit_depth not in valid_depths:
+                return None
+            if comp_method != 0 or filter_method != 0 or interlace not in (0, 1):
                 return None
         else:
             if chunk_type == b"IHDR":
                 return None
-            if chunk_type == b"IDAT" and chunk_len > 0:
-                has_idat = True
+            if chunk_type == b"PLTE":
+                if (
+                    has_plte
+                    or has_idat
+                    or color_type in (0, 4)
+                    or chunk_len == 0
+                    or chunk_len > 768
+                    or chunk_len % 3 != 0
+                ):
+                    return None
+                has_plte = True
+            elif chunk_type == b"IDAT":
+                if idat_ended:
+                    return None
+                if chunk_len > 0:
+                    has_idat = True
+                    try:
+                        out = decompressor.decompress(chunk_data, 65536)
+                        total_decompressed += len(out)
+                        while decompressor.unconsumed_tail:
+                            if total_decompressed > _PNG_MAX_ZLIB_CHECK_BYTES:
+                                return None
+                            out = decompressor.decompress(decompressor.unconsumed_tail, 65536)
+                            total_decompressed += len(out)
+                            if not out:
+                                break
+                    except zlib.error:
+                        return None
+                    if total_decompressed > _PNG_MAX_ZLIB_CHECK_BYTES:
+                        return None
             elif chunk_type == b"IEND":
                 if chunk_len != 0:
                     return None
                 saw_iend = True
+            else:
+                if has_idat:
+                    idat_ended = True
 
         pos = data_end + 4
         chunk_idx += 1
 
     if not (saw_iend and has_idat and pos == len(data) and width > 0 and height > 0):
         return None
+    if color_type == 3 and not has_plte:
+        return None
+    try:
+        tail = decompressor.flush(65536)
+        total_decompressed += len(tail)
+    except zlib.error:
+        return None
+    if not decompressor.eof or total_decompressed <= 0:
+        return None
+    if width < MAX_IMAGE_DIMENSION and height < MAX_IMAGE_DIMENSION and interlace == 0:
+        channels = _PNG_CHANNELS[color_type]
+        expected_raw = height * (1 + (width * channels * bit_depth + 7) // 8)
+        if expected_raw <= _PNG_MAX_ZLIB_CHECK_BYTES and total_decompressed != expected_raw:
+            return None
     return int(width), int(height)
 
 
@@ -1891,6 +1979,48 @@ def _collect_non_protected_list_slots(
                 _collect_non_protected_list_slots(item, lists, parent_key=parent_key)
 
 
+def _collect_all_str_slots(
+    node: Any,
+    slots: list[tuple[Any, Any, str]],
+) -> None:
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if isinstance(v, str) and v:
+                slots.append((node, k, v))
+            elif isinstance(v, (dict, list)):
+                _collect_all_str_slots(v, slots)
+    elif isinstance(node, list):
+        for idx, item in enumerate(node):
+            if isinstance(item, str) and item:
+                slots.append((node, idx, item))
+            elif isinstance(item, (dict, list)):
+                _collect_all_str_slots(item, slots)
+
+
+def _prune_oversized_dict_keys(
+    node: Any,
+    max_key_encoded: int = 256,
+) -> Any:
+    """对极端异常超长字典键执行安全键名缩略，防止单个超长键击穿 24000 字符上限。"""
+    if isinstance(node, dict):
+        rebuilt: dict[str, Any] = {}
+        for k, v in node.items():
+            ks = str(k)
+            if len(_json_dumps_compact(ks)) > max_key_encoded:
+                base = _binary_search_str_prefix(ks, max_key_encoded, suffix="...")
+                cand = base
+                idx = 1
+                while cand in rebuilt:
+                    cand = f"{base}_{idx}"
+                    idx += 1
+                ks = cand
+            rebuilt[ks] = _prune_oversized_dict_keys(v, max_key_encoded=max_key_encoded)
+        return rebuilt
+    if isinstance(node, list):
+        return [_prune_oversized_dict_keys(item, max_key_encoded=max_key_encoded) for item in node]
+    return node
+
+
 def _fit_json_budget(
     payload: dict[str, Any],
     max_chars: int = MAX_TEXT_CHARS,
@@ -2118,10 +2248,64 @@ def _fit_json_budget(
             suffix="...",
         )
 
+    # 9. 若受保护字段本身超长（如库中被篡改的超长 sha256），按编码长度降序缩减全部字符串值
+    if len(_json_dumps_compact(obj)) > max_chars:
+        all_str_slots: list[tuple[Any, Any, str]] = []
+        _collect_all_str_slots(obj, all_str_slots)
+        all_str_slots.sort(key=lambda item: len(_json_dumps_compact(item[2])), reverse=True)
+        for container, key_or_idx, _orig_val in all_str_slots:
+            if len(_json_dumps_compact(obj)) <= max_chars:
+                break
+            _shrink_field_in_obj(
+                obj,
+                lambda c=container, k=key_or_idx: c[k],
+                lambda val, c=container, k=key_or_idx: c.__setitem__(k, val),
+                max_chars,
+                suffix="...",
+            )
+
+    # 10. 若存在超长字典键或海量键值导致仍超限，先缩略超长键，最后降级为严格受控摘要字典
+    if len(_json_dumps_compact(obj)) > max_chars:
+        obj = _prune_oversized_dict_keys(obj)
+        if len(_json_dumps_compact(obj)) > max_chars:
+            # 按条目编码体积从大到小移除非核心顶层键，仍超限时构造保底摘要
+            removable = sorted(
+                (k for k in obj if k not in _PROTECTED_BUDGET_KEYS),
+                key=lambda k: len(_json_dumps_compact({k: obj[k]})),
+                reverse=True,
+            )
+            for k in removable:
+                if len(_json_dumps_compact(obj)) <= max_chars:
+                    break
+                obj.pop(k, None)
+            if len(_json_dumps_compact(obj)) > max_chars:
+                minimal: dict[str, Any] = {"truncated": True}
+                for k in (
+                    "ready",
+                    "mode",
+                    "version_id",
+                    "obs_id",
+                    "delivery_id",
+                    "status",
+                    "profile_key",
+                    "platform",
+                    "note_id",
+                    "error",
+                ):
+                    if k not in obj:
+                        continue
+                    val = obj[k]
+                    if isinstance(val, str) and len(_json_dumps_compact(val)) > 512:
+                        val = _binary_search_str_prefix(val, 512, suffix="...")
+                    cand = {**minimal, k: val}
+                    if len(_json_dumps_compact(cand)) <= max_chars:
+                        minimal = cand
+                obj = minimal
+
     final_text = _json_dumps_compact(obj)
-    assert len(final_text) <= max_chars, (
-        f"结构化预算裁剪后仍超过 {max_chars} 字符上限：{len(final_text)}"
-    )
+    if len(final_text) > max_chars:
+        obj = {"truncated": True}
+        final_text = _json_dumps_compact(obj)
     return obj, final_text
 
 
@@ -2191,14 +2375,49 @@ class MCPServer:
         )
 
     def _format_sanitized_config_error(self, target: Path, exc: ConfigError) -> str:
-        err_ctx = self._build_sanitize_context(
-            None,
-            extra_paths=[
-                (target.parent, "<config_dir>"),
-                *((r, "<repo_root>") for r in config._active_repo_roots()),
-            ],
-        )
+        extra: list[tuple[Path | str, str]] = [
+            (target.parent, "<config_dir>"),
+            *((r, "<repo_root>") for r in config._active_repo_roots()),
+        ]
+        # 若 TOML 可读但校验失败（如路径重叠/越界），一并收集其中声明的原始/解析路径做精准脱敏
+        with contextlib.suppress(OSError, tomllib.TOMLDecodeError, ValueError):
+            if target.is_file():
+                base_dir = target.resolve().parent
+                with target.open("rb") as f:
+                    raw = tomllib.load(f)
+                if isinstance(raw, dict):
+                    for key, label in (
+                        ("data_dir", "<data_dir>"),
+                        ("skills_dir", "<skills_dir>"),
+                    ):
+                        val = raw.get(key)
+                        if isinstance(val, str) and val.strip():
+                            extra.append((val.strip(), label))
+                            p = Path(val.strip()).expanduser()
+                            extra.append((p if p.is_absolute() else base_dir / p, label))
+                    sl = raw.get("social_listening")
+                    if isinstance(sl, dict) and isinstance(sl.get("db_path"), str):
+                        dbp = sl["db_path"].strip()
+                        if dbp:
+                            extra.append((dbp, "<social_listening_db>"))
+                            p = Path(dbp).expanduser()
+                            extra.append(
+                                (p if p.is_absolute() else base_dir / p, "<social_listening_db>")
+                            )
+                    profs = raw.get("profiles")
+                    if isinstance(profs, dict):
+                        for pcfg in profs.values():
+                            if isinstance(pcfg, dict) and isinstance(pcfg.get("skill_dir"), str):
+                                sd = pcfg["skill_dir"].strip()
+                                if sd:
+                                    extra.append((sd, "<skills_dir>"))
+                                    p = Path(sd).expanduser()
+                                    extra.append(
+                                        (p if p.is_absolute() else base_dir / p, "<skills_dir>")
+                                    )
+        err_ctx = self._build_sanitize_context(None, extra_paths=extra)
         safe_detail = err_ctx.sanitize_str(str(exc), allow_config_path=False)
+        safe_detail = _PAREN_ABS_PATH_RE.sub(r"\1<path>\2", safe_detail)
         return _RAW_ABS_PATH_FALLBACK_RE.sub("<path>", safe_detail)
 
     def _load_config_strict(self) -> Config:
@@ -3681,8 +3900,22 @@ def _reject_non_finite(token: str) -> Any:
     raise ValueError(f"不允许非有限 JSON 常量：{token}")
 
 
+def _has_lone_surrogate(text: str) -> bool:
+    try:
+        text.encode("utf-8")
+        return False
+    except UnicodeEncodeError:
+        return True
+
+
 def _is_valid_jsonrpc_id(value: Any) -> bool:
-    return value is None or (isinstance(value, (str, int)) and not isinstance(value, bool))
+    if value is None:
+        return True
+    if isinstance(value, int) and not isinstance(value, bool):
+        return True
+    if isinstance(value, str):
+        return not _has_lone_surrogate(value)
+    return False
 
 
 def _sanitize_jsonrpc_id(value: Any) -> str | int | None:
@@ -3690,7 +3923,7 @@ def _sanitize_jsonrpc_id(value: Any) -> str | int | None:
         return None
     if isinstance(value, int) and not isinstance(value, bool):
         return value
-    if isinstance(value, str):
+    if isinstance(value, str) and not _has_lone_surrogate(value):
         return value
     return None
 
@@ -3708,7 +3941,7 @@ def _write_frame(stdout: Any, payload: dict[str, Any], *, req_id: Any = None) ->
             ).encode("utf-8")
             + b"\n"
         )
-    except (TypeError, ValueError, OverflowError, RecursionError):
+    except (TypeError, ValueError, UnicodeEncodeError, OverflowError, RecursionError):
         fallback = {
             "jsonrpc": "2.0",
             "id": safe_req_id,

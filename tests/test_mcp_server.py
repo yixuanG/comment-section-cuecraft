@@ -3974,3 +3974,376 @@ def test_p2_2_concurrent_baseline_change_in_save_proposal_raises_conflict_and_cl
     finally:
         stale_conn.close()
     assert set(proposals_dir.glob("*.md")) == files_before
+
+
+def _r2_init(req_id: int = 1) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "r2-audit", "version": "1.0"},
+        },
+    }
+
+
+def test_r2_b1_budget_no_assert_oversized_key_and_protected_field_under_optimize(
+    tmp_path: Path,
+) -> None:
+    """复审阻断 #1：超长键与受保护字段在常规和 PYTHONOPTIMIZE=1 下均严守 <=24000。"""
+    fitted_key_obj, fitted_key_txt = mcp_server._fit_json_budget({"k" * 25000: "v"})
+    assert len(fitted_key_txt) <= 24000
+    assert json.loads(fitted_key_txt) == fitted_key_obj
+
+    cfg_path = _write_cfg(tmp_path)
+    cfg = _init_db(cfg_path)
+    prof = cfg.resolve_profile("kaobian")
+    conn = db.connect(cfg.db_path)
+    try:
+        v1, _ = distill.save_proposal(
+            conn,
+            cfg,
+            prof,
+            SkillPatchProposal(
+                profile_key="kaobian",
+                kind="cold_start",
+                base_version_id=None,
+                sample_count=1,
+                obs_watermark=0,
+                summary="正常版本",
+                bundle=SkillBundle(skill_md=_valid_skill_md("kaobian"), references={}),
+            ),
+        )
+        distill.apply_saved_proposal(conn, cfg, prof, v1)
+        conn.execute(
+            "UPDATE skill_versions SET content_sha256=? WHERE version_id=?",
+            ("a" * 25000, v1),
+        )
+    finally:
+        conn.close()
+
+    # 常规运行与 PYTHONOPTIMIZE=1 子进程均返回合法 JSON 且 <= 24000 字符
+    reqs: list[bytes | dict[str, Any]] = [
+        _r2_init(1),
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "get_skill", "arguments": {"profile": "kaobian"}},
+        },
+    ]
+    resps = _run_frames(reqs, cfg_path=cfg_path, mode="read-only")
+    assert not resps[1]["result"].get("isError")
+    txt = resps[1]["result"]["content"][0]["text"]
+    assert len(txt) <= 24000
+    assert json.loads(txt) == resps[1]["result"]["structuredContent"]
+
+    env = dict(os.environ)
+    env["PYTHONOPTIMIZE"] = "1"
+    raw_in = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in reqs)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-m",
+            "comment_section_cuecraft.mcp_server",
+            "--config",
+            str(cfg_path),
+            "--mode",
+            "read-only",
+        ],
+        input=raw_in,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=20,
+        check=True,
+    )
+    opt_resps = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
+    assert len(opt_resps) == 2
+    opt_txt = opt_resps[1]["result"]["content"][0]["text"]
+    assert len(opt_txt) <= 24000
+    assert json.loads(opt_txt) == opt_resps[1]["result"]["structuredContent"]
+
+
+def test_r2_b2_max_legal_skill_proposal_over_1mib_saved_read_and_cli_applied(
+    tmp_path: Path,
+) -> None:
+    """复审阻断 #2：最大合法体积提案（~64 KiB + 8x64000B，>1 MiB）可保存、回读并 CLI 应用。"""
+    cfg_path = _write_cfg(tmp_path)
+    cfg = _init_db(cfg_path)
+
+    prefix = "---\nname: kaobian\ndescription: 最大合法体积 Skill 提案\n---\n\n# 规则\n"
+    pad_line = ("A" * 99) + "\n"
+    skill_md = prefix + (pad_line * ((64000 - len(prefix.encode("utf-8"))) // len(pad_line)))
+    assert len(skill_md.encode("utf-8")) <= 65536
+
+    ref_hdr = "# 参考\n"
+    ref_body = ref_hdr + (pad_line * ((64000 - len(ref_hdr.encode("utf-8"))) // len(pad_line)))
+    assert 60000 <= len(ref_body.encode("utf-8")) <= 65536
+    refs = [{"name": f"ref_{i}.md", "content": ref_body} for i in range(8)]
+
+    resps = _run_frames(
+        [
+            _r2_init(1),
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "save_skill_proposal",
+                    "arguments": {
+                        "profile": "kaobian",
+                        "summary": "最大合法体积提案",
+                        "skill_md": skill_md,
+                        "references": refs,
+                        "obs_watermark": 0,
+                        "expected_base_version_id": 0,
+                    },
+                },
+            },
+        ],
+        cfg_path=cfg_path,
+        mode="workbench",
+    )
+    assert not resps[1]["result"].get("isError"), resps[1]
+    saved = _unpack_tool_json(resps[1])
+    vid = int(saved["version_id"])
+
+    conn = db.connect(cfg.db_path)
+    try:
+        row = db.get_skill_version(conn, vid)
+        assert row is not None
+        prop_file = Path(str(row["proposal_path"]))
+        assert prop_file.stat().st_size > 1 * 1024 * 1024
+    finally:
+        conn.close()
+
+    # 1. MCP get_skill_proposal 正常校验读取
+    get_resps = _run_frames(
+        [
+            _r2_init(1),
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_skill_proposal",
+                    "arguments": {"profile": "kaobian", "version_id": vid},
+                },
+            },
+        ],
+        cfg_path=cfg_path,
+        mode="read-only",
+    )
+    assert not get_resps[1]["result"].get("isError"), get_resps[1]
+    assert len(get_resps[1]["result"]["content"][0]["text"]) <= 24000
+
+    # 2. 真实 CLI apply-skill 退出 0 且 get_skill 完整性为真
+    rc = cli.main(
+        ["--config", str(cfg_path), "apply-skill", "--profile", "kaobian", "--version", str(vid)]
+    )
+    assert rc == 0
+    sk_resps = _run_frames(
+        [
+            _r2_init(1),
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "get_skill", "arguments": {"profile": "kaobian"}},
+            },
+        ],
+        cfg_path=cfg_path,
+        mode="read-only",
+    )
+    sk_obj = _unpack_tool_json(sk_resps[1])
+    assert sk_obj["integrity_ok"] is True
+    assert sk_obj["applied"]["version_id"] == vid
+
+
+def test_r2_b3_config_path_overlap_arbitrary_root_does_not_leak_abs_paths(
+    tmp_path: Path,
+) -> None:
+    """复审阻断 #3：任意根路径（含 /Library 及含空格路径）配置重叠错误绝不泄露绝对路径。"""
+    for skills_raw, data_raw, secret_marker in (
+        ("/Library/CuecraftReview", "/Library/CuecraftReview/data", "CuecraftReview"),
+        ("/Library/Cuecraft Space Dir", "/Library/Cuecraft Space Dir/data", "Cuecraft Space Dir"),
+    ):
+        cfg_path = tmp_path / f"overlap_{secret_marker.replace(' ', '_')}.toml"
+        cfg_path.write_text(
+            f'skills_dir = "{skills_raw}"\n'
+            f'data_dir = "{data_raw}"\n'
+            '\n[profiles."考编答疑"]\n'
+            'slug = "kaobian"\n'
+            'platform = "xiaohongshu"\n'
+            'mode = "observe"\n'
+            'keywords = ["省考"]\n',
+            encoding="utf-8",
+        )
+        resps = _run_frames(
+            [
+                _r2_init(1),
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "get_status", "arguments": {}},
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "resources/read",
+                    "params": {"uri": "cuecraft://skills/kaobian/SKILL.md"},
+                },
+            ],
+            cfg_path=cfg_path,
+            mode="read-only",
+        )
+        assert resps[1]["result"]["isError"] is True
+        assert resps[2]["error"]["code"] == -32002
+        dumped = json.dumps(resps[1:], ensure_ascii=False)
+        assert skills_raw not in dumped
+        assert data_raw not in dumped
+        assert secret_marker not in dumped
+
+
+def test_r2_b4_png_invalid_ihdr_bit_depth_and_bad_idat_zlib_rejected(
+    tmp_path: Path,
+) -> None:
+    """复审阻断 #4：非法 IHDR 位深/缺 PLTE/坏 IDAT 流的 PNG 均被拒绝并附带 ocr_text。"""
+    cfg_path = _write_cfg(tmp_path)
+    cfg = _init_db(cfg_path)
+    nid = "668888111122223333444455"
+    img_dir = cfg.images_dir / "xiaohongshu" / nid
+    img_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. bit_depth = 3（RGB 只允许 8/16），CRC 合法
+    bad_depth_ihdr = struct.pack(">IIBBBBB", 1, 1, 3, 2, 0, 0, 0)
+    bad_depth_png = (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", bad_depth_ihdr)
+        + _png_chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00"))
+        + _png_chunk(b"IEND", b"")
+    )
+    # 2. indexed color_type = 3 缺少 PLTE
+    no_plte_ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 3, 0, 0, 0)
+    no_plte_png = (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", no_plte_ihdr)
+        + _png_chunk(b"IDAT", zlib.compress(b"\x00\x00"))
+        + _png_chunk(b"IEND", b"")
+    )
+    # 3. 合法 IHDR 但 IDAT 非合法 zlib 流
+    bad_zlib_ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    bad_zlib_png = (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", bad_zlib_ihdr)
+        + _png_chunk(b"IDAT", b"not-a-valid-zlib-stream")
+        + _png_chunk(b"IEND", b"")
+    )
+    # 4. 合法 1x1 RGB PNG 对照
+    good_png = _make_png_bytes(1, 1)
+
+    samples = [
+        (0, bad_depth_png, "非法位深兜底OCR"),
+        (1, no_plte_png, "缺PLTE兜底OCR"),
+        (2, bad_zlib_png, "坏ZLIB兜底OCR"),
+        (3, good_png, "正常1x1图片OCR"),
+    ]
+    conn = db.connect(cfg.db_path)
+    try:
+        db.upsert_cue(
+            conn,
+            Cue(
+                platform="xiaohongshu",
+                note_id=nid,
+                url=f"https://www.xiaohongshu.com/explore/{nid}",
+                title="PNG IHDR 校验",
+            ),
+        )
+        db.enqueue(conn, "kaobian", "xiaohongshu", nid)
+        imgs = []
+        for idx, blob, ocr in samples:
+            (img_dir / f"{idx}.png").write_bytes(blob)
+            imgs.append(
+                CueImage(
+                    idx=idx,
+                    url="",
+                    mime="image/png",
+                    bytes_size=len(blob),
+                    fetch_status="ok",
+                    ocr_text=ocr,
+                    ocr_status="ok",
+                )
+            )
+        db.save_images(conn, "xiaohongshu", nid, imgs)
+    finally:
+        conn.close()
+
+    resps = _run_frames(
+        [
+            _r2_init(1),
+            *[
+                {
+                    "jsonrpc": "2.0",
+                    "id": 10 + idx,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "get_cue_image",
+                        "arguments": {
+                            "profile": "kaobian",
+                            "platform": "xiaohongshu",
+                            "note_id": nid,
+                            "idx": idx,
+                        },
+                    },
+                }
+                for idx, _, _ in samples
+            ],
+        ],
+        cfg_path=cfg_path,
+        mode="read-only",
+    )
+    for i, (_idx, _blob, ocr) in enumerate(samples[:3]):
+        r = resps[1 + i]["result"]
+        assert r["isError"] is True
+        assert ocr in r["content"][0]["text"]
+    ok_r = resps[4]["result"]
+    assert not ok_r.get("isError")
+    assert ok_r["content"][1]["type"] == "image"
+
+
+def test_r2_b5_lone_surrogate_jsonrpc_id_rejected_and_session_recovers(
+    tmp_path: Path,
+) -> None:
+    """复审阻断 #5：含孤立代理项 \\ud800 的请求 id 返回 -32600 且不终止进程，后续 ping 正常恢复。"""
+    cfg_path = _write_cfg(tmp_path)
+    raw_in = (
+        b'{"jsonrpc":"2.0","id":"\\ud800","method":"ping"}\n'
+        b'{"jsonrpc":"2.0","id":2,"method":"ping"}\n'
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-m",
+            "comment_section_cuecraft.mcp_server",
+            "--config",
+            str(cfg_path),
+            "--mode",
+            "read-only",
+        ],
+        input=raw_in,
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    lines = [json.loads(ln) for ln in proc.stdout.decode("utf-8").splitlines() if ln.strip()]
+    assert len(lines) == 2
+    assert lines[0]["id"] is None
+    assert lines[0]["error"]["code"] == -32600
+    assert lines[1] == {"jsonrpc": "2.0", "id": 2, "result": {}}

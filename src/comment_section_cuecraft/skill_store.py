@@ -41,7 +41,7 @@ _SAFE_REF_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.md$")
 _SAFE_PROPOSAL_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.md$")
 _FRONTMATTER_KEY_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$")
 _NESTED_MAP_LINE_RE = re.compile(r"^[^:\s#][^:#]*:(?:\s+.*|$)")
-_MAX_PROPOSAL_BYTES = 1 * 1024 * 1024
+_MAX_PROPOSAL_BYTES = 4 * 1024 * 1024
 
 # 轻量脱敏：清理裸露的小红书/Rednote 链接与临时会话查询凭证
 _XHS_URL_RE = re.compile(
@@ -541,6 +541,11 @@ def save_proposal(
     )
 
     rendered = _render_proposal_markdown(normalized_proposal).encode("utf-8")
+    if len(rendered) > _MAX_PROPOSAL_BYTES:
+        max_mib = _MAX_PROPOSAL_BYTES // (1024 * 1024)
+        raise CuecraftError(
+            f"渲染后的提案文件超过 {max_mib} MiB 上限（当前 {len(rendered)} 字节），请精简后重试"
+        )
     sha = bundle_sha256(normalized_bundle)
     proposals_dir = cfg.skill_history_dir / profile.slug / "proposals"
 
@@ -724,7 +729,8 @@ def load_saved_proposal(
             if not stat.S_ISREG(st.st_mode):
                 raise CuecraftError(f"提案 #{version_id} 目标不是常规文件，拒绝读取")
             if st.st_size > _MAX_PROPOSAL_BYTES:
-                raise CuecraftError(f"提案 #{version_id} 文件超过 1 MiB 上限，拒绝读取")
+                max_mib = _MAX_PROPOSAL_BYTES // (1024 * 1024)
+                raise CuecraftError(f"提案 #{version_id} 文件超过 {max_mib} MiB 上限，拒绝读取")
             with os.fdopen(fd, "rb") as f:
                 raw_bytes = f.read(_MAX_PROPOSAL_BYTES + 1)
                 fd = -1
@@ -737,7 +743,8 @@ def load_saved_proposal(
             os.close(proposals_fd)
 
     if len(raw_bytes) > _MAX_PROPOSAL_BYTES:
-        raise CuecraftError(f"提案 #{version_id} 文件超过 1 MiB 上限，拒绝读取")
+        max_mib = _MAX_PROPOSAL_BYTES // (1024 * 1024)
+        raise CuecraftError(f"提案 #{version_id} 文件超过 {max_mib} MiB 上限，拒绝读取")
 
     try:
         raw_text = raw_bytes.decode("utf-8")
