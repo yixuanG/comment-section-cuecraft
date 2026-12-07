@@ -1,0 +1,87 @@
+# 复制到 ~/.config/comment-section-cuecraft/config.toml 后按本机环境修改。
+# 也可以用环境变量 CUECRAFT_CONFIG 指向别的位置。
+# 这份文件不含任何真实账号、Cookie 或密钥；你自己的配置不要提交进仓库。
+
+# SQLite 库、首图缓存、浏览器资料目录和导出结果都放在这里，必须在仓库目录之外。
+data_dir = "~/comment-section-cuecraft-data"
+
+# 蒸馏出的 Skills 默认存放目录（推荐单独做 Git 版本管理，方便回滚和给其他 Agent 复用）。
+skills_dir = "~/comment-section-cuecraft-data/skills"
+
+[limits]
+comments_top_n = 20          # 每条求助帖抓热度最高的前多少条已有评论（用于判断“是否已被答透”）
+max_notes_per_keyword = 20   # 每次每个关键词最多取多少条候选帖
+delay_min_seconds = 3.0      # 采集请求之间的随机最小间隔（秒）
+delay_max_seconds = 10.0     # 采集请求之间的随机最大间隔（秒）
+
+[browser]
+# 小红书只读找帖使用独立浏览器资料目录（务必用小号登录，与日常发评主号隔离）。
+path = ""          # 留空：依次查找 ego lite、Chrome、Chromium、Edge
+headless = false   # 不建议开：无界面更容易触发风控，且无法手动过验证
+
+[llm]
+# 读图（识别首图文字）、求助初筛、旁观样本蒸馏及第二阶段起草使用任意 OpenAI 兼容接口。
+base_url = ""
+api_key = ""
+model = ""
+vision_model = ""            # 可选：留空时复用 model；首图含关键信息时用于识别图文文字
+fallback_model = ""          # 主模型限流或过载时切换
+timeout_seconds = 60
+request_interval = 0.5
+
+[social_listening]
+# 预留接口：与姐妹项目 social-listening-pipeline 对接（未来完整版打包入口）。
+# 第一阶段保持 enabled = false 即可完全独立运行。
+enabled = false
+db_path = ""                 # 可选：指向 social-listening-pipeline 的只读 pipeline.db
+mcp_command = []             # 可选：例如 ["uv", "--directory", "/path/to/social-listening-pipeline", "run", "cpipe", "mcp"]
+
+# ============================================================================
+# 自定义搜索分组（支持任意增删；每个分组可绑定独立的关键词、排除词与人设 Skill）
+# MVP 预置以下三组，按需增改关键词即可。
+# ============================================================================
+
+[profiles."考编"]
+description = "公考/事业编/教师编等考编人群的备考、选岗、申论行测与面试真实求助帖"
+platform = "xiaohongshu"
+keywords = [
+    "考编 求助",
+    "事业编 怎么准备",
+    "省考 申论 怎么学",
+    "考公 选岗 纠结",
+    "在职考编 时间安排",
+]
+exclude = ["机构广告", "内部资料免费领", "打卡第", "卖课"]
+note_type = "all"            # all | image | video（求助帖大量为图文，默认不限）
+sort_by = "latest"           # latest | comprehensive（获客优先抢最新鲜帖）
+publish_time = "week"        # day | week | half_year | anytime
+
+[profiles."留学择校"]
+description = "留学申请、院校项目对比、课程难度与选校定位类真实求助帖"
+platform = "xiaohongshu"
+keywords = [
+    "留学 择校 求助",
+    "选校 纠结 怎么选",
+    "offer 比较 选哪个",
+    "新加坡 留学 课程 推荐",
+    "硕士 申请 定位",
+]
+exclude = ["避雷黑中介", "接单", "保录", "广告"]
+note_type = "all"
+sort_by = "latest"
+publish_time = "week"
+
+[profiles."白领AI教培"]
+description = "职场人学习AI工具、AI办公提效、转行/副业技能提升相关真实求助帖"
+platform = "xiaohongshu"
+keywords = [
+    "职场 学AI 怎么入门",
+    "AI办公 工具 推荐 求助",
+    "零基础 学AI 报班 值得吗",
+    "普通人 用AI 提效",
+    "打工人 学AI 从哪开始",
+]
+exclude = ["免费领课", "训练营招生", "副业日入", "卖资料"]
+note_type = "all"
+sort_by = "latest"
+publish_time = "week"

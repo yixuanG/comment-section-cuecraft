@@ -1,0 +1,30 @@
+# 采集到的数据、旁观记录、登录信息、本机配置一律不进仓库
+/data/
+/browser/
+/exports/
+/images/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+config.toml
+.env
+.env.*
+*cookie*
+*cookies*
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/
