@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from .errors import ConflictError
 from .models import (
     Cue,
     CueComment,
@@ -253,6 +254,9 @@ DDL_STATEMENTS: tuple[str, ...] = (
         set_at   INTEGER NOT NULL,
         FOREIGN KEY (run_id) REFERENCES runs(run_id)
     )""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS idx_obs_supersedes_unique
+        ON observations (supersedes_obs_id)
+        WHERE supersedes_obs_id IS NOT NULL""",
     """CREATE VIEW IF NOT EXISTS v_effective_observations AS
         SELECT o.*
         FROM observations o
@@ -301,10 +305,11 @@ def write_tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     conn.execute("BEGIN IMMEDIATE")
     try:
         yield conn
+        conn.execute("COMMIT")
     except BaseException:
-        conn.execute("ROLLBACK")
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
         raise
-    conn.execute("COMMIT")
 
 
 def init(conn: sqlite3.Connection) -> None:
@@ -487,11 +492,102 @@ def save_access(
         )
 
 
+def get_valid_access(
+    conn: sqlite3.Connection,
+    platform: str,
+    note_id: str,
+    *,
+    ttl_hours: float,
+    now: int | None = None,
+) -> dict[str, Any] | None:
+    """读取未过期的临时访问凭证（超过 token_ttl_hours 返回 None）。"""
+    row = conn.execute(
+        """SELECT xsec_token, xsec_source, observed_at
+           FROM note_access
+           WHERE platform=? AND note_id=?""",
+        (platform, note_id),
+    ).fetchone()
+    if row is None:
+        return None
+    token = str(row["xsec_token"] or "").strip()
+    if not token:
+        return None
+    if ttl_hours <= 0:
+        return None
+    current = int(time.time()) if now is None else int(now)
+    observed_at = int(row["observed_at"] or 0)
+    if (current - observed_at) > ttl_hours * 3600:
+        return None
+    return {
+        "xsec_token": token,
+        "xsec_source": str(row["xsec_source"] or ""),
+        "observed_at": observed_at,
+    }
+
+
 def save_images(
     conn: sqlite3.Connection, platform: str, note_id: str, images: list[CueImage]
 ) -> int:
     with write_tx(conn):
         for img in images:
+            existing = conn.execute(
+                "SELECT image_key, url FROM cue_images WHERE platform=? AND note_id=? AND idx=?",
+                (platform, note_id, img.idx),
+            ).fetchone()
+            source_changed = False
+            if existing is not None:
+                old_key = str(existing["image_key"] or "")
+                old_url = str(existing["url"] or "")
+                if img.image_key and old_key and img.image_key != old_key:
+                    source_changed = True
+                elif (
+                    img.url
+                    and old_url
+                    and img.url != old_url
+                    and (not img.image_key or img.image_key != old_key)
+                ):
+                    source_changed = True
+
+            if source_changed:
+                conn.execute(
+                    """UPDATE cue_images
+                       SET image_key=?,
+                           url=?,
+                           local_relpath=?,
+                           mime=?,
+                           bytes=?,
+                           sha256=?,
+                           fetch_status=?,
+                           fetch_error=?,
+                           fetched_at=?,
+                           ocr_text=?,
+                           ocr_backend=?,
+                           ocr_model=?,
+                           ocr_status=?,
+                           ocr_at=?
+                       WHERE platform=? AND note_id=? AND idx=?""",
+                    (
+                        img.image_key,
+                        img.url,
+                        img.local_relpath,
+                        img.mime,
+                        img.bytes_size,
+                        img.sha256,
+                        img.fetch_status,
+                        img.fetch_error,
+                        img.fetched_at,
+                        img.ocr_text,
+                        img.ocr_backend,
+                        img.ocr_model,
+                        img.ocr_status,
+                        img.ocr_at,
+                        platform,
+                        note_id,
+                        img.idx,
+                    ),
+                )
+                continue
+
             conn.execute(
                 """INSERT INTO cue_images (
                      platform, note_id, idx, image_key, url, local_relpath, mime,
@@ -500,17 +596,10 @@ def save_images(
                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(platform, note_id, idx) DO UPDATE SET
                      image_key=COALESCE(NULLIF(excluded.image_key, ''), cue_images.image_key),
-                     url=excluded.url,
-                     local_relpath=CASE
-                       WHEN excluded.local_relpath != '' THEN excluded.local_relpath
-                       WHEN excluded.url != cue_images.url
-                            AND (
-                              excluded.image_key = ''
-                              OR excluded.image_key != cue_images.image_key
-                            )
-                         THEN ''
-                       ELSE cue_images.local_relpath
-                     END,
+                     url=COALESCE(NULLIF(excluded.url, ''), cue_images.url),
+                     local_relpath=COALESCE(
+                       NULLIF(excluded.local_relpath, ''), cue_images.local_relpath
+                     ),
                      mime=COALESCE(NULLIF(excluded.mime, ''), cue_images.mime),
                      bytes=COALESCE(excluded.bytes, cue_images.bytes),
                      sha256=COALESCE(NULLIF(excluded.sha256, ''), cue_images.sha256),
@@ -525,12 +614,6 @@ def save_images(
                      fetched_at=COALESCE(excluded.fetched_at, cue_images.fetched_at),
                      ocr_text=CASE
                        WHEN excluded.ocr_status != 'pending' THEN excluded.ocr_text
-                       WHEN excluded.url != cue_images.url
-                            AND (
-                              excluded.image_key = ''
-                              OR excluded.image_key != cue_images.image_key
-                            )
-                         THEN ''
                        ELSE cue_images.ocr_text
                      END,
                      ocr_backend=CASE
@@ -543,12 +626,6 @@ def save_images(
                      END,
                      ocr_status=CASE
                        WHEN excluded.ocr_status != 'pending' THEN excluded.ocr_status
-                       WHEN excluded.url != cue_images.url
-                            AND (
-                              excluded.image_key = ''
-                              OR excluded.image_key != cue_images.image_key
-                            )
-                         THEN 'pending'
                        ELSE cue_images.ocr_status
                      END,
                      ocr_at=COALESCE(excluded.ocr_at, cue_images.ocr_at)""",
@@ -611,12 +688,16 @@ def save_comments(conn: sqlite3.Connection, comments: list[CueComment]) -> int:
 
 
 def known_ids(conn: sqlite3.Connection, platform: str, note_ids: Iterable[str]) -> set[str]:
+    """返回已采集详情或已有正文内容的 note_id（仅导入 URL 空壳且未采详情的除外）。"""
     ids = [nid for nid in note_ids if nid]
     if not ids:
         return set()
     placeholders = ",".join("?" for _ in ids)
     rows = conn.execute(
-        f"SELECT note_id FROM cues WHERE platform=? AND note_id IN ({placeholders})",
+        f"""SELECT note_id FROM cues
+            WHERE platform=?
+              AND (content_fetched_at IS NOT NULL OR title != '' OR body != '')
+              AND note_id IN ({placeholders})""",
         (platform, *ids),
     ).fetchall()
     return {str(r["note_id"]) for r in rows}
@@ -633,10 +714,24 @@ def enqueue(
     status: str = "new",
     triage_score: float | None = None,
     triage_reason: str = "",
+    account_label: str = "",
 ) -> bool:
-    """将帖子加入指定分组队列。已存在时不覆盖既有处理状态。返回 True 表示新入队。"""
+    """将帖子加入指定分组队列；同主号已交接的晚入队条目自动标为 handled_elsewhere。"""
     now = int(time.time())
+    effective_status = status
     with write_tx(conn):
+        if account_label and effective_status in ("new", "filtered", "drafted"):
+            handed = conn.execute(
+                """SELECT 1
+                   FROM deliveries d
+                   JOIN observations o ON o.obs_id = d.obs_id
+                   WHERE d.platform=? AND d.note_id=? AND d.account_label=?
+                     AND o.profile_key != ?
+                   LIMIT 1""",
+                (platform, note_id, account_label, profile_key),
+            ).fetchone()
+            if handed is not None:
+                effective_status = "handled_elsewhere"
         cur = conn.execute(
             """INSERT OR IGNORE INTO profile_cues (
                  profile_key, platform, note_id, source_keyword, first_run_id,
@@ -648,7 +743,7 @@ def enqueue(
                 note_id,
                 source_keyword,
                 run_id,
-                status,
+                effective_status,
                 triage_score,
                 triage_reason,
                 now,
@@ -791,39 +886,87 @@ def record_observation(
     *,
     sibling_profiles_same_account: Iterable[str] = (),
 ) -> int:
-    """同一事务内幂等落库观察样本、更新分组状态、创建独立 delivery 并标记同主号其他分组。"""
+    """同一事务内幂等落库观察样本、强校验并发前置条件、创建独立 delivery 并标记同主号其他分组。"""
     action_id = obs.client_action_id.strip() or uuid.uuid4().hex
     now = obs.created_at or int(time.time())
     with write_tx(conn):
         existing = conn.execute(
-            "SELECT obs_id FROM observations WHERE client_action_id=?",
+            """SELECT obs_id, profile_key, platform, note_id, action
+               FROM observations WHERE client_action_id=?""",
             (action_id,),
         ).fetchone()
         if existing is not None:
+            if (
+                str(existing["profile_key"]) != obs.profile_key
+                or str(existing["platform"]) != obs.platform
+                or str(existing["note_id"]) != obs.note_id
+                or str(existing["action"]) != obs.action
+            ):
+                raise ConflictError("client_action_id 已被其他条目或动作占用")
             return int(existing["obs_id"])
 
-        cur = conn.execute(
-            """INSERT INTO observations (
-                 client_action_id, profile_key, platform, note_id, action, phase,
-                 draft_id, draft_visible, human_reply, skip_reason, human_note,
-                 supersedes_obs_id, created_at
-               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                action_id,
-                obs.profile_key,
-                obs.platform,
-                obs.note_id,
-                obs.action,
-                obs.phase,
-                obs.draft_id,
-                1 if obs.draft_visible else 0,
-                obs.human_reply,
-                obs.skip_reason,
-                obs.human_note,
-                obs.supersedes_obs_id,
-                now,
-            ),
-        )
+        pc_row = conn.execute(
+            """SELECT status FROM profile_cues
+               WHERE profile_key=? AND platform=? AND note_id=?""",
+            (obs.profile_key, obs.platform, obs.note_id),
+        ).fetchone()
+        if pc_row is not None and obs.action == "reply":
+            if str(pc_row["status"]) == "handled_elsewhere":
+                raise ConflictError("该帖子已由同主号其他分组处理，不能重复交接")
+            if obs.account_label:
+                sibling_delivery = conn.execute(
+                    """SELECT 1
+                       FROM deliveries d
+                       JOIN observations o ON o.obs_id = d.obs_id
+                       WHERE d.platform=? AND d.note_id=? AND d.account_label=?
+                         AND o.profile_key != ?
+                       LIMIT 1""",
+                    (obs.platform, obs.note_id, obs.account_label, obs.profile_key),
+                ).fetchone()
+                if sibling_delivery is not None:
+                    raise ConflictError("同主号已在其他分组交接过该帖子，请刷新后查看")
+
+        if pc_row is not None:
+            head_rows = conn.execute(
+                """SELECT obs_id FROM v_effective_observations
+                   WHERE profile_key=? AND platform=? AND note_id=?
+                   ORDER BY obs_id DESC""",
+                (obs.profile_key, obs.platform, obs.note_id),
+            ).fetchall()
+            current_head = int(head_rows[0]["obs_id"]) if head_rows else None
+            if current_head is None:
+                if obs.supersedes_obs_id is not None:
+                    raise ConflictError("supersedes_obs_id 无效：该条目尚无既有观察记录")
+            elif obs.supersedes_obs_id != current_head:
+                raise ConflictError("该条目已有更新的观察记录，请刷新页面后重试")
+
+        try:
+            cur = conn.execute(
+                """INSERT INTO observations (
+                     client_action_id, profile_key, platform, note_id, action, phase,
+                     draft_id, draft_visible, human_reply, skip_reason, human_note,
+                     supersedes_obs_id, created_at
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    action_id,
+                    obs.profile_key,
+                    obs.platform,
+                    obs.note_id,
+                    obs.action,
+                    obs.phase,
+                    obs.draft_id,
+                    1 if obs.draft_visible else 0,
+                    obs.human_reply,
+                    obs.skip_reason,
+                    obs.human_note,
+                    obs.supersedes_obs_id,
+                    now,
+                ),
+            )
+        except sqlite3.IntegrityError as e:
+            if "supersedes_obs_id" in str(e):
+                raise ConflictError("并发修订冲突：该观察记录已被其他提交覆盖，请刷新后重试") from e
+            raise
         obs_id = int(cur.lastrowid)
         new_status = "handed_off" if obs.action == "reply" else "skipped"
         conn.execute(
@@ -861,11 +1004,12 @@ def mark_posted(
     posted_text: str | None = None,
     posted_comment_id: str | None = None,
 ) -> None:
+    """记录实际发出定稿与发出时间，保留已有的公开可见性核验结论不被回退。"""
     now = int(time.time())
     with write_tx(conn):
         cur = conn.execute(
             """UPDATE deliveries
-               SET status='posted',
+               SET status=CASE WHEN status = 'handed_off' THEN 'posted' ELSE status END,
                    posted_text=COALESCE(?, posted_text),
                    posted_comment_id=COALESCE(NULLIF(?, ''), posted_comment_id),
                    posted_at=COALESCE(posted_at, ?),
@@ -960,6 +1104,13 @@ def create_skill_version(
             ),
         )
         return int(cur.lastrowid)
+
+
+def get_skill_version(conn: sqlite3.Connection, version_id: int) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM skill_versions WHERE version_id=?",
+        (version_id,),
+    ).fetchone()
 
 
 def latest_applied_skill(conn: sqlite3.Connection, profile_key: str) -> sqlite3.Row | None:

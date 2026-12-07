@@ -120,23 +120,27 @@ class WebSocket:
     def __init__(self, url: str, timeout: float = 10) -> None:
         u = urlparse(url)
         self.sock = socket.create_connection((u.hostname, u.port), timeout=timeout)
-        key = base64.b64encode(os.urandom(16)).decode()
-        self.sock.sendall(
-            f"GET {u.path} HTTP/1.1\r\nHost: {u.hostname}:{u.port}\r\n"
-            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode()
-        )
-        head = b""
-        while b"\r\n\r\n" not in head:
-            chunk = self.sock.recv(4096)
-            if not chunk:
-                raise BrowserError("浏览器的调试接口没有回应")
-            head += chunk
-        head, _, rest = head.partition(b"\r\n\r\n")
-        if b" 101 " not in head.split(b"\r\n", 1)[0]:
-            raise BrowserError("浏览器的调试接口拒绝了连接")
-        self._buf = rest
-        self._parts: list[bytes] = []
+        try:
+            key = base64.b64encode(os.urandom(16)).decode()
+            self.sock.sendall(
+                f"GET {u.path} HTTP/1.1\r\nHost: {u.hostname}:{u.port}\r\n"
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode()
+            )
+            head = b""
+            while b"\r\n\r\n" not in head:
+                chunk = self.sock.recv(4096)
+                if not chunk:
+                    raise BrowserError("浏览器的调试接口没有回应")
+                head += chunk
+            head, _, rest = head.partition(b"\r\n\r\n")
+            if b" 101 " not in head.split(b"\r\n", 1)[0]:
+                raise BrowserError("浏览器的调试接口拒绝了连接")
+            self._buf = rest
+            self._parts: list[bytes] = []
+        except BaseException:
+            self.close()
+            raise
 
     def send(self, text: str) -> None:
         self._send_frame(0x1, text.encode("utf-8"))
@@ -224,6 +228,7 @@ class Page:
         self._requests: dict[str, dict[str, Any]] = {}
         self._finished: list[str] = []
         self._sent = 0
+        self._nav_gen = 0
         self._newest: dict[str, int] = {}
         self._loaded = False
         self.call("Page.enable")
@@ -290,18 +295,23 @@ class Page:
         elif method == "Network.requestWillBeSent":
             request = p.get("request") or {}
             if self.track in request.get("url", "") and request.get("method") != "OPTIONS":
+                prev = self._requests.get(rid)
                 self._sent += 1
                 endpoint = request["url"].split("?", 1)[0]
                 self._newest[endpoint] = self._sent
-                self._requests[rid] = {
+                entry: dict[str, Any] = {
                     "url": request["url"],
                     "method": request.get("method", "GET"),
                     "post_data": request.get("postData") or "",
                     "has_post_data": bool(request.get("hasPostData")),
                     "status": 0,
                     "sent": self._sent,
+                    "nav_gen": prev["nav_gen"] if prev is not None else self._nav_gen,
                     "endpoint": endpoint,
                 }
+                if prev is not None and prev.get("pre_cutoff"):
+                    entry["pre_cutoff"] = True
+                self._requests[rid] = entry
         elif method == "Network.responseReceived" and rid in self._requests:
             response = p.get("response") or {}
             self._requests[rid]["status"] = response.get("status", 0)
@@ -317,6 +327,7 @@ class Page:
 
     def goto(self, url: str, timeout: float = 45, settle: float = 2.0) -> str:
         self._drain_pending()
+        self._nav_gen += 1
         self._loaded = False
         self._requests.clear()
         self._finished.clear()
@@ -393,10 +404,13 @@ class Page:
                 "post_data": post_data,
                 "status": info["status"],
                 "json": body,
+                "nav_gen": info.get("nav_gen", self._nav_gen),
             }
             for extra in ("verify", "canceled", "pre_cutoff"):
                 if info.get(extra):
                     item[extra] = info[extra]
+            if info.get("nav_gen", self._nav_gen) != self._nav_gen:
+                item["pre_cutoff"] = True
             if info["sent"] < self._newest.get(info["endpoint"], 0):
                 item["superseded"] = True
             out.append(item)
@@ -426,16 +440,28 @@ class Page:
         return bool(moved)
 
 
+def _pgid_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
 def _stop(proc: subprocess.Popen, ws: WebSocket | None = None) -> None:
     try:
+        sent_close = False
         if ws is not None:
             try:
                 ws.send(json.dumps({"id": 0, "method": "Browser.close"}))
+                sent_close = True
             except BrowserError:
                 pass
             ws.close()
         if _IS_WINDOWS:
-            if proc.poll() is None and ws is not None:
+            if proc.poll() is None and sent_close:
                 try:
                     proc.wait(timeout=STOP_PATIENCE[0])
                 except subprocess.TimeoutExpired:
@@ -449,17 +475,32 @@ def _stop(proc: subprocess.Popen, ws: WebSocket | None = None) -> None:
             else:
                 runner._kill_group(proc)
             return
+        if sent_close and proc.poll() is None:
+            try:
+                proc.wait(timeout=min(2.0, float(STOP_PATIENCE[0])))
+            except subprocess.TimeoutExpired:
+                pass
+        pgid = proc.pid
         for sig, patience in zip((signal.SIGTERM, signal.SIGKILL), STOP_PATIENCE, strict=True):
-            if proc.poll() is not None:
+            if proc.poll() is not None and not _pgid_alive(pgid):
                 return
             try:
-                os.killpg(proc.pid, sig)
+                os.killpg(pgid, sig)
             except (ProcessLookupError, PermissionError):
                 pass
-            try:
-                proc.wait(timeout=patience)
-            except subprocess.TimeoutExpired:
-                continue
+            deadline = time.monotonic() + patience
+            while time.monotonic() < deadline:
+                if proc.poll() is None:
+                    try:
+                        proc.wait(timeout=min(0.1, max(0.01, deadline - time.monotonic())))
+                    except subprocess.TimeoutExpired:
+                        pass
+                elif not _pgid_alive(pgid):
+                    return
+                else:
+                    time.sleep(min(0.1, max(0.01, deadline - time.monotonic())))
+            if proc.poll() is not None and not _pgid_alive(pgid):
+                return
     finally:
         runner.unregister_live(proc)
         runner._release_group(proc)

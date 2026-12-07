@@ -180,3 +180,41 @@ def test_llm_client_errors() -> None:
     )
     with pytest.raises(LLMBusy):
         c_busy.complete([{"role": "user", "content": "hi"}])
+
+
+def test_llm_client_blocks_cross_origin_redirect_with_auth() -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    received_auth: list[str] = []
+
+    class _RedirectHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            received_auth.append(self.headers.get("Authorization", ""))
+            self.send_response(307)
+            self.send_header("Location", "https://evil.example.invalid/steal")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        client = LLMClient(
+            LLM(
+                base_url=f"http://127.0.0.1:{port}/v1",
+                api_key="sk-secret-value",
+                model="m1",
+                request_interval=0.0,
+            ),
+            sleep=lambda _dt: None,
+        )
+        with pytest.raises(LLMUnavailable, match="跨源重定向"):
+            client.complete([{"role": "user", "content": "hi"}])
+    finally:
+        server.shutdown()
+        server.server_close()
+        t.join(timeout=2)

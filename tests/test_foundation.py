@@ -283,3 +283,245 @@ def test_cli_init_profiles_and_status(tmp_path: Path, capsys: pytest.CaptureFixt
     status_out = capsys.readouterr().out
     assert "线索总数：0" in status_out
     assert "social-listening 挂接：关闭" in status_out
+
+
+def test_config_symlink_overlap_nan_and_plaintext_warning(tmp_path: Path) -> None:
+    # 1) nan / inf 数值拒绝
+    bad_nan = tmp_path / "nan.toml"
+    bad_nan.write_text(
+        f'data_dir = "{tmp_path / "d1"}"\n'
+        f'skills_dir = "{tmp_path / "s1"}"\n'
+        "[limits]\ndelay_min_seconds = nan\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(config.ConfigError, match="有限数值"):
+        config.load(bad_nan)
+
+    # 2) skills_dir 与 data_dir 重合或相互包含拒绝
+    overlap = tmp_path / "overlap.toml"
+    overlap.write_text(
+        f'data_dir = "{tmp_path / "same"}"\nskills_dir = "{tmp_path / "same"}"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(config.ConfigError, match="重合"):
+        config.load(overlap)
+
+    # 3) data_dir 内的子目录软链指回代码仓库拒绝
+    if config.REPO_ROOT is not None:
+        tricky = tmp_path / "tricky_data"
+        tricky.mkdir()
+        (tricky / "images").symlink_to(config.REPO_ROOT)
+        sym_cfg = tmp_path / "sym.toml"
+        sym_cfg.write_text(
+            f'data_dir = "{tricky}"\nskills_dir = "{tmp_path / "sk"}"\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(config.ConfigError, match="仓库"):
+            config.load(sym_cfg)
+
+    # 4) 两个分组共用同一个 skill_dir 拒绝
+    dup_sd = tmp_path / "dup_sd.toml"
+    shared_sd = tmp_path / "shared_skill"
+    dup_sd.write_text(
+        f'data_dir = "{tmp_path / "d2"}"\nskills_dir = "{tmp_path / "s2"}"\n'
+        f'[profiles."A"]\nslug = "a"\nskill_dir = "{shared_sd}"\n'
+        f'[profiles."B"]\nslug = "b"\nskill_dir = "{shared_sd}"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(config.ConfigError, match="同一个 Skill 目录"):
+        config.load(dup_sd)
+
+    # 5) 明文 api_key 发出 UserWarning 且不回显密钥值
+    secret = "sk-test-never-echo-1234567890"
+    warn_cfg = tmp_path / "warn.toml"
+    warn_cfg.write_text(
+        f'data_dir = "{tmp_path / "d3"}"\nskills_dir = "{tmp_path / "s3"}"\n'
+        f'[llm]\napi_key = "{secret}"\n',
+        encoding="utf-8",
+    )
+    with pytest.warns(UserWarning, match="明文") as caught:
+        config.load(warn_cfg)
+    assert all(secret not in str(w.message) for w in caught)
+
+
+def test_db_concurrency_guards_ttl_image_invalidation_and_mark_posted(tmp_path: Path) -> None:
+    from comment_section_cuecraft.errors import ConflictError
+    from comment_section_cuecraft.models import CueImage, NoteAccess
+
+    conn = db.connect(tmp_path / "cuecraft.db")
+    try:
+        db.init(conn)
+        cue = Cue(
+            platform="xiaohongshu",
+            note_id="690000000000000000000099",
+            url="https://www.xiaohongshu.com/explore/690000000000000000000099",
+            title="求助贴",
+            content_fetched_at=1000,
+        )
+        db.upsert_cue(conn, cue)
+        db.enqueue(conn, "prof-a", cue.platform, cue.note_id, account_label="main")
+
+        # 1) 分组 A 交接后，晚入队的同主号分组 B 直接落为 handled_elsewhere
+        obs1_id = db.record_observation(
+            conn,
+            Observation(
+                profile_key="prof-a",
+                platform=cue.platform,
+                note_id=cue.note_id,
+                action="reply",
+                human_reply="先看大纲再选方向",
+                client_action_id="act-1",
+                account_label="main",
+            ),
+        )
+        assert db.enqueue(conn, "prof-b", cue.platform, cue.note_id, account_label="main") is True
+        b_status = conn.execute(
+            "SELECT status FROM profile_cues WHERE profile_key='prof-b' AND note_id=?",
+            (cue.note_id,),
+        ).fetchone()["status"]
+        assert b_status == "handled_elsewhere"
+
+        # 2) handled_elsewhere 不能重复交接；同 client_action_id 换动作/换条目报 ConflictError
+        with pytest.raises(ConflictError, match="同主号"):
+            db.record_observation(
+                conn,
+                Observation(
+                    profile_key="prof-b",
+                    platform=cue.platform,
+                    note_id=cue.note_id,
+                    action="reply",
+                    human_reply="重复交接",
+                    account_label="main",
+                ),
+            )
+        with pytest.raises(ConflictError, match="client_action_id"):
+            db.record_observation(
+                conn,
+                Observation(
+                    profile_key="prof-a",
+                    platform=cue.platform,
+                    note_id=cue.note_id,
+                    action="skip",
+                    skip_reason="其他",
+                    client_action_id="act-1",
+                ),
+            )
+
+        # 3) 过期编辑 / 并发分叉 supersedes 报 ConflictError
+        with pytest.raises(ConflictError, match="已有更新"):
+            db.record_observation(
+                conn,
+                Observation(
+                    profile_key="prof-a",
+                    platform=cue.platform,
+                    note_id=cue.note_id,
+                    action="reply",
+                    human_reply="没带 supersedes",
+                    supersedes_obs_id=None,
+                ),
+            )
+        obs2_id = db.record_observation(
+            conn,
+            Observation(
+                profile_key="prof-a",
+                platform=cue.platform,
+                note_id=cue.note_id,
+                action="reply",
+                human_reply="正常修订版",
+                supersedes_obs_id=obs1_id,
+            ),
+        )
+        with pytest.raises(ConflictError, match="已有更新"):
+            db.record_observation(
+                conn,
+                Observation(
+                    profile_key="prof-a",
+                    platform=cue.platform,
+                    note_id=cue.note_id,
+                    action="reply",
+                    human_reply="旧父版本并发抢写",
+                    supersedes_obs_id=obs1_id,
+                ),
+            )
+        assert len(db.training_samples(conn, "prof-a")) == 1
+        assert db.training_samples(conn, "prof-a")[0].obs_id == obs2_id
+
+        # 4) mark_posted 不得回退已公开核验的 delivery 状态
+        d_id = conn.execute(
+            "SELECT delivery_id FROM deliveries WHERE obs_id=?", (obs1_id,)
+        ).fetchone()["delivery_id"]
+        db.add_visibility_check(conn, int(d_id), checker="small_account", result="visible")
+        db.mark_posted(conn, int(d_id), posted_text="补充实际发出文字")
+        d_row = conn.execute(
+            "SELECT status, posted_text FROM deliveries WHERE delivery_id=?", (d_id,)
+        ).fetchone()
+        assert d_row["status"] == "publicly_verified"
+        assert d_row["posted_text"] == "补充实际发出文字"
+
+        # 5) image_key 变更时成组失效缓存与 OCR 状态
+        db.save_images(
+            conn,
+            cue.platform,
+            cue.note_id,
+            [
+                CueImage(
+                    idx=0,
+                    image_key="img/v1.jpg",
+                    url="https://sns-webpic-qc.xhscdn.com/img/v1.jpg",
+                    local_relpath="xiaohongshu/x/0.jpg",
+                    mime="image/jpeg",
+                    bytes_size=1234,
+                    sha256="aaa",
+                    fetch_status="ok",
+                    ocr_text="旧图文字",
+                    ocr_status="ok",
+                )
+            ],
+        )
+        db.save_images(
+            conn,
+            cue.platform,
+            cue.note_id,
+            [
+                CueImage(
+                    idx=0,
+                    image_key="img/v2.jpg",
+                    url="https://sns-webpic-qc.xhscdn.com/img/v2.jpg",
+                )
+            ],
+        )
+        img_row = conn.execute(
+            "SELECT image_key, local_relpath, sha256, fetch_status, ocr_text, ocr_status "
+            "FROM cue_images WHERE platform=? AND note_id=? AND idx=0",
+            (cue.platform, cue.note_id),
+        ).fetchone()
+        assert dict(img_row) == {
+            "image_key": "img/v2.jpg",
+            "local_relpath": "",
+            "sha256": "",
+            "fetch_status": "pending",
+            "ocr_text": "",
+            "ocr_status": "pending",
+        }
+
+        # 6) get_valid_access 严格执行 TTL
+        db.save_access(
+            conn,
+            cue.platform,
+            cue.note_id,
+            NoteAccess(xsec_token="tok_ttl", xsec_source="pc_search", observed_at=10_000),
+        )
+        assert (
+            db.get_valid_access(
+                conn, cue.platform, cue.note_id, ttl_hours=1.0, now=12_000
+            )
+            is not None
+        )
+        assert (
+            db.get_valid_access(
+                conn, cue.platform, cue.note_id, ttl_hours=1.0, now=20_000
+            )
+            is None
+        )
+    finally:
+        conn.close()

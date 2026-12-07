@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import os
 import tomllib
+import warnings
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -15,13 +17,32 @@ OCR_BACKENDS = ("local", "llm", "none")
 DEFAULT_IMAGE_HOSTS = ("*.xhscdn.com", "*.xiaohongshu.com")
 
 
-def _detect_repo_root() -> Path | None:
-    """仅在源码检出目录运行时定位仓库根目录，用于阻止 data_dir/skills_dir 落进仓库。"""
-    here = Path(__file__).resolve()
-    for parent in here.parents:
+def _find_git_repo_from(start: Path) -> Path | None:
+    resolved = start.resolve()
+    candidates = [resolved, *resolved.parents]
+    for parent in candidates:
         if (parent / "pyproject.toml").is_file() and (parent / ".git").exists():
             return parent
     return None
+
+
+def _detect_repo_root() -> Path | None:
+    """定位源码检出目录根，用于阻止数据目录与 Skill 目录落进仓库。"""
+    return _find_git_repo_from(Path(__file__))
+
+
+def _active_repo_roots() -> tuple[Path, ...]:
+    """同时检查源码所在仓库与当前工作目录所在仓库（覆盖 wheel 安装后在仓库内运行的场景）。"""
+    roots: list[Path] = []
+    if REPO_ROOT is not None:
+        roots.append(REPO_ROOT)
+    try:
+        cwd_root = _find_git_repo_from(Path.cwd())
+    except OSError:
+        cwd_root = None
+    if cwd_root is not None and cwd_root not in roots:
+        roots.append(cwd_root)
+    return tuple(roots)
 
 
 REPO_ROOT: Path | None = _detect_repo_root()
@@ -148,11 +169,60 @@ class ConfigError(Exception):
     pass
 
 
+def _is_same_or_within(path: Path, parent: Path) -> bool:
+    return path == parent or parent in path.parents
+
+
+def _resolve_config_path(raw: str, base_dir: Path) -> Path:
+    p = Path(raw).expanduser()
+    if not p.is_absolute():
+        p = base_dir / p
+    return p.resolve()
+
+
 def _ensure_outside_repo(path: Path, label: str) -> None:
-    if REPO_ROOT is None:
-        return
-    if path == REPO_ROOT or REPO_ROOT in path.parents:
-        raise ConfigError(f"{label} 不能放在代码仓库目录里：{path}")
+    resolved = path.resolve()
+    for repo in _active_repo_roots():
+        if _is_same_or_within(resolved, repo):
+            raise ConfigError(f"{label} 不能放在代码仓库目录里：{resolved}")
+
+
+def _validate_runtime_paths(cfg: Config) -> None:
+    """校验所有派生运行时路径都在仓库外且不存在危险重叠（含软链解析）。"""
+    _ensure_outside_repo(cfg.data_dir, "data_dir")
+    _ensure_outside_repo(cfg.db_path, "db_path")
+    _ensure_outside_repo(cfg.images_dir, "images_dir")
+    _ensure_outside_repo(cfg.skill_history_dir, "skill_history_dir")
+    _ensure_outside_repo(cfg.browser_profile_dir("xiaohongshu"), "browser_profile_dir")
+    _ensure_outside_repo(cfg.skills_dir, "skills_dir")
+
+    resolved_data = cfg.data_dir.resolve()
+    resolved_skills = cfg.skills_dir.resolve()
+    if resolved_skills == resolved_data or _is_same_or_within(resolved_data, resolved_skills):
+        raise ConfigError(
+            f"skills_dir ({resolved_skills}) 不能与 data_dir ({resolved_data}) 重合或包含 data_dir"
+        )
+    if _is_same_or_within(resolved_skills, cfg.skill_history_dir.resolve()):
+        raise ConfigError("skills_dir 不能位于 skill_history 目录内")
+
+    seen_skill_dirs: dict[Path, str] = {}
+    for slug, prof in cfg.profiles.items():
+        sdir = cfg.skill_dir_for(prof).resolve()
+        _ensure_outside_repo(sdir, f'profiles."{prof.name}".skill_dir')
+        if sdir == resolved_data or _is_same_or_within(resolved_data, sdir):
+            raise ConfigError(
+                f'profiles."{prof.name}".skill_dir ({sdir}) 不能与 data_dir 重合或包含 data_dir'
+            )
+        if _is_same_or_within(sdir, cfg.skill_history_dir.resolve()):
+            raise ConfigError(
+                f'profiles."{prof.name}".skill_dir ({sdir}) 不能位于 skill_history 目录内'
+            )
+        if sdir in seen_skill_dirs:
+            other = seen_skill_dirs[sdir]
+            raise ConfigError(
+                f"分组 {slug!r} 与 {other!r} 解析到了同一个 Skill 目录：{sdir}"
+            )
+        seen_skill_dirs[sdir] = slug
 
 
 def _expect_bool(val: Any, key: str, path: Path) -> bool:
@@ -173,6 +243,8 @@ def _expect_number(val: Any, key: str, path: Path, *, low: float | None = None) 
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ConfigError(f"{path} 里的 {key} 必须是数字，收到：{val!r}")
     f = float(val)
+    if not math.isfinite(f):
+        raise ConfigError(f"{path} 里的 {key} 必须是有限数值，收到：{val!r}")
     if low is not None and f < low:
         raise ConfigError(f"{path} 里的 {key} 不能小于 {low}，收到：{f}")
     return f
@@ -213,16 +285,19 @@ def load(path: Path | None = None) -> Config:
 
     if "data_dir" not in raw:
         raise ConfigError(f"{target} 里缺少 data_dir")
-    data_dir = Path(_expect_str(raw["data_dir"], "data_dir", target)).expanduser().resolve()
+    base_dir = target.resolve().parent
+    data_dir = _resolve_config_path(_expect_str(raw["data_dir"], "data_dir", target), base_dir)
     _ensure_outside_repo(data_dir, "data_dir")
 
     if "skills_dir" in raw:
         raw_skills = _expect_str(raw["skills_dir"], "skills_dir", target)
-        skills_dir = Path(raw_skills).expanduser().resolve() if raw_skills.strip() else (
-            data_dir / "skills"
+        skills_dir = (
+            _resolve_config_path(raw_skills, base_dir)
+            if raw_skills.strip()
+            else (data_dir / "skills").resolve()
         )
     else:
-        skills_dir = data_dir / "skills"
+        skills_dir = (data_dir / "skills").resolve()
     _ensure_outside_repo(skills_dir, "skills_dir")
 
     limits = _parse_limits(raw.get("limits"), target)
@@ -231,10 +306,10 @@ def load(path: Path | None = None) -> Config:
     workbench = _parse_workbench(raw.get("workbench"), target)
     browser = _parse_browser(raw.get("browser"), target)
     llm = _parse_llm(raw.get("llm"), target)
-    sl = _parse_social_listening(raw.get("social_listening"), target)
-    profiles = _parse_profiles(raw.get("profiles"), target)
+    sl = _parse_social_listening(raw.get("social_listening"), target, base_dir)
+    profiles = _parse_profiles(raw.get("profiles"), target, base_dir)
 
-    return Config(
+    cfg = Config(
         data_dir=data_dir,
         skills_dir=skills_dir,
         limits=limits,
@@ -246,6 +321,8 @@ def load(path: Path | None = None) -> Config:
         social_listening=sl,
         profiles=profiles,
     )
+    _validate_runtime_paths(cfg)
+    return cfg
 
 
 def _check_unknown(section: dict[str, Any], cls: type, name: str, path: Path) -> None:
@@ -389,9 +466,16 @@ def _parse_llm(raw: object, path: Path) -> LLM:
     d = _as_table(raw, "llm", path)
     _check_unknown(d, LLM, "llm", path)
     default = LLM()
+    api_key = _expect_str(d.get("api_key", default.api_key), "llm.api_key", path)
+    if api_key.strip():
+        warnings.warn(
+            f"{path} 在 [llm] 中明文配置了 api_key，建议改用 api_key_env 从环境变量读取。",
+            UserWarning,
+            stacklevel=2,
+        )
     return LLM(
         base_url=_expect_str(d.get("base_url", default.base_url), "llm.base_url", path),
-        api_key=_expect_str(d.get("api_key", default.api_key), "llm.api_key", path),
+        api_key=api_key,
         api_key_env=_expect_str(d.get("api_key_env", default.api_key_env), "llm.api_key_env", path),
         model=_expect_str(d.get("model", default.model), "llm.model", path),
         vision_model=_expect_str(
@@ -418,7 +502,9 @@ def _parse_llm(raw: object, path: Path) -> LLM:
     )
 
 
-def _parse_social_listening(raw: object, path: Path) -> SocialListeningIntegration:
+def _parse_social_listening(
+    raw: object, path: Path, base_dir: Path
+) -> SocialListeningIntegration:
     d = _as_table(raw, "social_listening", path)
     _check_unknown(d, SocialListeningIntegration, "social_listening", path)
     cmd = (
@@ -426,14 +512,16 @@ def _parse_social_listening(raw: object, path: Path) -> SocialListeningIntegrati
         if "mcp_command" in d
         else ()
     )
+    raw_db = _expect_str(d.get("db_path", ""), "social_listening.db_path", path).strip()
+    resolved_db = str(_resolve_config_path(raw_db, base_dir)) if raw_db else ""
     return SocialListeningIntegration(
         enabled=_expect_bool(d.get("enabled", False), "social_listening.enabled", path),
         mcp_command=cmd,
-        db_path=_expect_str(d.get("db_path", ""), "social_listening.db_path", path),
+        db_path=resolved_db,
     )
 
 
-def _parse_profiles(raw: object, path: Path) -> dict[str, KeywordProfile]:
+def _parse_profiles(raw: object, path: Path, base_dir: Path) -> dict[str, KeywordProfile]:
     if raw is None:
         return {}
     if not isinstance(raw, dict):
@@ -458,11 +546,14 @@ def _parse_profiles(raw: object, path: Path) -> dict[str, KeywordProfile]:
         if slug in out:
             raise ConfigError(f"{path} 中存在重复的分组 slug：{slug!r}")
 
-        skill_dir = _expect_str(values.get("skill_dir", ""), f'profiles."{name}".skill_dir', path)
-        if skill_dir.strip():
-            _ensure_outside_repo(
-                Path(skill_dir).expanduser().resolve(), f'profiles."{name}".skill_dir'
-            )
+        skill_dir_raw = _expect_str(
+            values.get("skill_dir", ""), f'profiles."{name}".skill_dir', path
+        )
+        skill_dir = ""
+        if skill_dir_raw.strip():
+            resolved_sd = _resolve_config_path(skill_dir_raw, base_dir)
+            _ensure_outside_repo(resolved_sd, f'profiles."{name}".skill_dir')
+            skill_dir = str(resolved_sd)
 
         keywords = (
             _expect_str_tuple(values["keywords"], f'profiles."{name}".keywords', path)

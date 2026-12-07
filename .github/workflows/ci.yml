@@ -18,3 +18,11 @@ jobs:
         run: uv run pytest
       - name: 有没有误带数据或登录信息
         run: uv run python scripts/check_no_data.py
+      - name: 构建 wheel 并在隔离环境验证命令行与工作台静态资源
+        run: |
+          uv build --wheel --out-dir dist-check
+          uv venv .wheel-smoke
+          uv pip install --python .wheel-smoke/bin/python dist-check/*.whl
+          .wheel-smoke/bin/cuecraft --version
+          .wheel-smoke/bin/python -c "from importlib import resources; r = resources.files('comment_section_cuecraft').joinpath('ui'); assert r.joinpath('index.html').is_file() and r.joinpath('app.js').is_file()"
+          rm -rf dist-check .wheel-smoke

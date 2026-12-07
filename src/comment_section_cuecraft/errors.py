@@ -56,3 +56,7 @@ class LLMBusy(CuecraftError):
 
 class LLMOutputError(CuecraftError):
     """大模型返回内容被拒、被长度截断或无法解析为约定结构。"""
+
+
+class ConflictError(CuecraftError):
+    """并发冲突或前置状态已过期（如过期编辑、同账号重复交接、幂等键冲突）。"""

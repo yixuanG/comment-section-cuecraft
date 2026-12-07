@@ -194,3 +194,83 @@ def test_page_evaluate_raises_browser_error_on_exception() -> None:
     page = browser.Page(_ErrWS([]))  # type: ignore[arg-type]
     with pytest.raises(BrowserError, match="ReferenceError"):
         page.evaluate("broken()")
+
+
+def test_page_redirect_reusing_request_id_preserves_pre_cutoff() -> None:
+    events = [
+        {
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "redir1",
+                "request": {"url": "https://edith.xiaohongshu.com/api/sns/web/v1/search/notes"},
+            },
+        },
+    ]
+    ws = _FakeWS(
+        events,
+        bodies={"redir1": json.dumps({"code": 0, "data": {"items": [{"id": "old"}]}})},
+    )
+    page = browser.Page(ws)  # type: ignore[arg-type]
+    page.clear_responses("/search/notes")
+    ws._queue.extend(
+        [
+            json.dumps(
+                {
+                    "method": "Network.requestWillBeSent",
+                    "params": {
+                        "requestId": "redir1",
+                        "request": {
+                            "url": "https://edith.xiaohongshu.com/api/sns/web/v1/search/notes?r=1"
+                        },
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "method": "Network.responseReceived",
+                    "params": {"requestId": "redir1", "response": {"status": 200, "headers": {}}},
+                }
+            ),
+            json.dumps({"method": "Network.loadingFinished", "params": {"requestId": "redir1"}}),
+        ]
+    )
+    page.wait(0.05)
+    got = page.responses("/search/notes", settle=0.0)
+    assert len(got) == 1 and got[0]["pre_cutoff"] is True
+
+
+def test_stop_cleans_process_group_after_leader_exits() -> None:
+    import os
+    import subprocess
+    import sys
+    import time
+
+    from comment_section_cuecraft import runner
+
+    if sys.platform == "win32":
+        pytest.skip("POSIX 进程组清理回归")
+
+    code = (
+        "import subprocess, sys, time; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+        "print(p.pid, flush=True)"
+    )
+    leader = runner.spawn([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+    assert leader.stdout is not None
+    child_pid_str = leader.stdout.readline().strip()
+    leader.wait(timeout=5)
+    assert leader.poll() is not None
+    child_pid = int(child_pid_str)
+    # 确认子进程在首领退出后仍存活
+    os.kill(child_pid, 0)
+    browser._stop(leader, None)
+    # 给内核回收留短暂窗口
+    for _ in range(20):
+        try:
+            os.kill(child_pid, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            break
+    else:
+        os.kill(child_pid, 9)
+        pytest.fail("首领退出后 _stop() 未清理同进程组残留子进程")

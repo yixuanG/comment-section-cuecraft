@@ -1,10 +1,28 @@
 #!/bin/sh
-# 拦住直接推送到 main，并顺手跑一次防数据泄漏检查。
+# 拦住直接推送到 main，并对待推送提交与暂存区执行防数据泄漏检查。
 # 启用方法：git config core.hooksPath scripts/hooks
+ZERO="0000000000000000000000000000000000000000"
+PYTHON_BIN="$(command -v python3 || command -v python)"
+
 while read -r local_ref local_sha remote_ref remote_sha; do
   if [ "$remote_ref" = "refs/heads/main" ]; then
     echo "不能直接推送到 main，请推到自己的分支后提合并请求。" >&2
     exit 1
   fi
+  if [ "$local_sha" = "$ZERO" ] || [ -z "$local_sha" ]; then
+    continue
+  fi
+  if [ "$remote_sha" = "$ZERO" ] || [ -z "$remote_sha" ]; then
+    RANGE="$local_sha"
+  else
+    RANGE="${remote_sha}..${local_sha}"
+  fi
+  if [ -n "$PYTHON_BIN" ] && [ -f "scripts/check_no_data.py" ]; then
+    "$PYTHON_BIN" scripts/check_no_data.py --range "$RANGE" || exit 1
+  fi
 done
+
+if [ -n "$PYTHON_BIN" ] && [ -f "scripts/check_no_data.py" ]; then
+  "$PYTHON_BIN" scripts/check_no_data.py --staged || exit 1
+fi
 exit 0

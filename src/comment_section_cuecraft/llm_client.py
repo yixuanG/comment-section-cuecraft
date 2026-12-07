@@ -86,6 +86,39 @@ def extract_json_object(content: str) -> dict[str, Any]:
     return found[0]
 
 
+class _NoCrossOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """拒绝携带 Authorization 头的跨源重定向，防止 API Key 泄露给第三方域名。"""
+
+    @staticmethod
+    def _origin(url: str) -> tuple[str, str, int | None]:
+        p = urlparse(url)
+        scheme = p.scheme.lower()
+        host = (p.hostname or "").lower()
+        port = p.port
+        if port is None:
+            port = 443 if scheme == "https" else (80 if scheme == "http" else None)
+        return scheme, host, port
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        has_auth = any(k.lower() == "authorization" for k, _v in req.header_items())
+        if has_auth and self._origin(req.full_url) != self._origin(newurl):
+            raise LLMUnavailable("大模型接口发生跨源重定向，为保护 API Key 已拒绝跟随")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _default_urlopen(req: urllib.request.Request, *, timeout: float) -> Any:
+    opener = urllib.request.build_opener(_NoCrossOriginRedirectHandler())
+    return opener.open(req, timeout=timeout)
+
+
 class LLMClient:
     """OpenAI 兼容 `/chat/completions` 客户端，带主备切换与间隔控制。"""
 
@@ -100,7 +133,7 @@ class LLMClient:
         self.cfg = cfg
         self._sleep = sleep
         self._clock = clock
-        self._opener = opener or urllib.request.urlopen
+        self._opener = opener or _default_urlopen
         self._resting_until: dict[str, float] = {}
         self._last_request: float | None = None
         self._warned_plaintext = False
@@ -179,6 +212,8 @@ class LLMClient:
             with self._opener(req, timeout=self.cfg.timeout_seconds) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 data = json.loads(raw)
+        except LLMUnavailable:
+            raise
         except urllib.error.HTTPError as e:
             text = e.read().decode("utf-8", errors="replace")[:500]
             low = text.lower()
@@ -249,7 +284,7 @@ class LLMClient:
                 except _ModelMissing as e:
                     last = e
                     outcomes.append("missing")
-                except LLMOutputError:
+                except (LLMOutputError, LLMUnavailable):
                     raise
                 break
         if "busy" in outcomes:
