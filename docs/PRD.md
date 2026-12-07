@@ -25,12 +25,16 @@
 ### 3.1 自定义搜索分组（支持任意垂直领域）
 
 搜索关键词按「分组（Profile）」配置在本地 `config.toml` 里，**支持任意增删改**，每个分组可独立配置：
+- `slug`（必填）：小写字母/数字/连字符（`^[a-z0-9][a-z0-9-]{0,63}$`），作为稳定的数据库键、Skill 目录名和 `SKILL.md` 的 `name`（中文展示名可自由修改而不破坏历史关联）；
+- `mode`：分组粒度的运行模式——`observe`（默认，阶段 1 纯人工回复 + AI 旁观，服务端强制禁止草稿）或 `assist`（阶段 2，必须已有经人审落盘的 `applied` Skill 后才允许开启）；
+- `account_label`：该分组对应的发评主号标签（默认 `"main"`），同主号在分组 A 回复过某帖后，其他分组队列里的同一帖自动标为 `handled_elsewhere`（不污染跳过负样本）；
 - `keywords`：一组或多组搜索关键词（同一垂直领域通常要拆多个长尾词去搜）；
-- `exclude`：标题/正文命中即降权或排除的广告/噪音词；
+- `exclude`：标题/正文/图文字命中即归入「已过滤」分栏的广告/噪音词（阶段 1 不藏帖不丢弃，避免负样本偏差）；
+- `skip_reasons`（可选）：该分组自定义的跳过原因胶囊；
 - `note_type`：`all`（默认，同时收图文与视频）/ `image` / `video`；
 - `sort_by`：`latest`（默认按最新，抢前排）/ `comprehensive`；
 - `publish_time`：`day` / `week`（默认）/ `half_year` / `anytime`；
-- `skill_dir`（可选）：该分组/人设对应的 `SKILL.md` 产物目录。
+- `skill_dir`（可选）：该分组对应的现役 `SKILL.md` 产物目录（必须在代码仓库之外）。
 
 MVP 在 [config.example.toml](../config.example.toml) 中预置三组可直接开跑的示例配置：
 1. **`考编`**：考编求助、事业编备考、省考申论、选岗纠结、在职时间安排等；
@@ -72,21 +76,27 @@ MVP 在 [config.example.toml](../config.example.toml) 中预置三组可直接�
 
 ## 4. 数据结构与状态机
 
-核心实体保存在仓库外的本机 SQLite（WAL 模式）：
+核心实体保存在仓库外的本机 SQLite（WAL 模式，Schema v1 全部声明外键与 CHECK 约束，详见 [ARCHITECTURE.md](ARCHITECTURE.md)）：
 
-| 表 | 用途 | 关键字段 |
+| 表 / 视图 | 用途 | 关键字段 |
 |---|---|---|
-| `runs` | 每次找帖任务记录 | `run_id, profile_name, platform, keyword, started_at, finished_at, found_count, new_count` |
-| `cues` | 候选求助帖 | `(platform, note_id)` 主键、`domain, url, title, body, image_urls_json, image_texts_json, author_id, author_name, published_at, likes, comments_count, profile_name, triage_status, raw_json` |
-| `cue_comments` | 原帖已有热评 | `(platform, note_id, comment_id)` 主键、`text, likes, author_name, parent_id, published_at` |
-| `observations` | 阶段 1/2 人工操作旁观记录 | `obs_id, platform, note_id, profile_name, action(reply/skip), human_reply, skip_reason, human_note, draft_id(阶段2关联), created_at` |
-| `drafts` | 阶段 2 AI 草稿记录 | `draft_id, platform, note_id, profile_name, skill_version, model, draft_text, evidence_json, created_at` |
-| `deliveries` | 交接与发送状态机 | `delivery_id, platform, note_id, target_comment_id, obs_id, mode(manual_handoff/controlled_write), status(handed_off/submitted/publicly_verified/shadowbanned/unknown), account_label, updated_at` |
-| `skill_versions` | Skill 蒸馏与发版记录 | `version_id, profile_name, skill_path, sample_count, summary, applied_at` |
+| `runs` | 每次找帖任务与停批原因 | `run_id, profile_key, platform, keyword, status, stop_reason, filter_verified, found_count, new_count, detail_pages, stale_count` |
+| `cues` | 平台内容事实（不含业务分组状态） | `(platform, note_id)` 主键、`origin, url, note_type, title, body, tags_json, author_*, published_at, likes, collects, comments_count, shares, raw_json` |
+| `note_access` | 小号临时访问凭证（独立隔离、不导出） | `(platform, note_id)` 主键、`xsec_token, xsec_source, observed_at` |
+| `cue_images` | 按序号对齐的图片缓存与读图文字 | `(platform, note_id, idx)` 主键、`image_key, url, local_relpath, mime, bytes, sha256, fetch_status, ocr_text, ocr_backend, ocr_status` |
+| `cue_comments` | 原帖已有热评与二级回复 | `(platform, note_id, comment_id)` 主键、`text, likes, author_name, parent_id, rank, published_at` |
+| `profile_cues` | 分组队列与初筛状态（按 `slug` 隔离） | `(profile_key, platform, note_id)` 主键、`source_keyword, status(new/filtered/expired/handled_elsewhere/drafted/handed_off/skipped), triage_score, triage_reason` |
+| `observations` | 只追加的人工操作旁观记录 | `obs_id, client_action_id UNIQUE, profile_key, platform, note_id, action, phase, draft_id, draft_visible, human_reply, skip_reason, human_note, supersedes_obs_id` |
+| `drafts` | 阶段 2 AI 草稿记录 | `draft_id, profile_key, platform, note_id, skill_version_id NOT NULL, model, prompt_hash, draft_text, evidence_json, status` |
+| `deliveries` | 一条观察对应一条交接记录 | `delivery_id, obs_id UNIQUE, platform, note_id, account_label, mode(manual_handoff), status(handed_off/posted/publicly_verified/not_visible/deleted/unknown), posted_text` |
+| `visibility_checks` | 只追加的公开可见抽检历史 | `check_id, delivery_id, checker(manual/small_account), result(visible/not_found/note_gone/unknown), matched_comment_id, similarity, note` |
+| `skill_versions` | Skill 提案、生效与回滚审计 | `version_id, profile_key, slug, kind, parent_version_id, status, content_sha256, proposal_path, backup_dir, sample_count, obs_watermark` |
+| `risk_cooldowns` | 触发风控/登录失效的持久冷却表 | `platform, until, reason, run_id, set_at` |
+| `v_effective_observations` / `v_export_cues` | 有效学习样本视图 / 脱敏导出视图 | 蒸馏只读最新有效观察；导出视图排除 `manual`、凭证与人工回复 |
 
 状态流转严格区分：
-- 阶段 1：`new` → `replied (handed_off)` / `skipped` →（可选抽检）`publicly_verified` / `shadowbanned` / `unknown`
-- 阶段 2：`new` → `drafted` → `approved` → `handed_off`（修改草稿自动令旧批准失效）
+- 阶段 1（`mode = "observe"`）：`new` / `filtered` → `handed_off`（或 `skipped`；同主号其他分组标 `handled_elsewhere`）→ `posted` → 抽检记录入 `visibility_checks`；
+- 阶段 2（`mode = "assist"`）：`new` → `drafted` → `handed_off` / `skipped`。
 
 ## 5. 给 `social-listening-pipeline` 预留的四大接口
 
@@ -94,7 +104,7 @@ MVP 在 [config.example.toml](../config.example.toml) 中预置三组可直接�
 
 1. **统一内容标识契约**：与 `social-listening-pipeline` 保持一致的 `(platform, note_id)` 主键（对应其 `(platform, video_id)`）和 `raw_json` 完整落盘策略，跨模块联动零转换成本。
 2. **可插拔线索源契约（`CueSource`）**：采集层只通过 `search_cues(profile, keyword, limit)` 与 `fetch_cue_detail(ref)` 输出统一 `Cue` 对象；未来既可以直接复用 `social-listening-pipeline` 抽出来的浏览器模块，也可以挂接 `OpenCLI` 或人工粘贴导入。
-3. **只读知识源契约（`KnowledgeProvider`）**：预留 `search_evidence(query, limit)` 和 `topic_summary(query)` 接口，配置区已留好 `[social_listening]` 段。阶段 1 默认关闭、独立运行；完整版直接桥接 `social-listening-pipeline` 的只读 MCP 或 SQLite，让 AI 起草专业答疑时能查证同行案例与观众原话。
+3. **只读知识源契约（`KnowledgeProvider`）**：预留 `search_evidence(query, limit)` 和 `topic_brief(query)` 接口，配置区已留好 `[social_listening]` 段。阶段 1 默认关闭、独立运行；完整版优先通过 MCP stdio 调用 `social-listening-pipeline` 的 `search_videos` / `topic_brief`，直连只读 SQLite 仅作兜底且严格锁定 `user_version == 4`（即连即关），让 AI 起草专业答疑时能查证同行案例与观众原话。
 4. **标准产出与面板边界**：蒸馏产物严格遵循标准 `SKILL.md` + `references/` 格式（可直接装进 WorkBuddy / Claude Code / Codex）；本机工作台走回环 JSON 接口，未来可直接嵌入完整版桌面/Web 工作台作为独立标签页。
 
 ## 6. 必须守住的红线

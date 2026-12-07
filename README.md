@@ -20,7 +20,10 @@
 ## 文档
 
 - [需求文档（PRD）](docs/PRD.md)
+- [冻结架构与模块契约（ARCHITECTURE）](docs/ARCHITECTURE.md)
 - [开发计划（PLAN）](docs/PLAN.md)
+- [小红书只读找帖与风控说明](docs/小红书.md)
+- [参与开发（CONTRIBUTING）](CONTRIBUTING.md)
 - [配置示例](config.example.toml)
 
 ## 快速开始（当前为阶段 0 骨架）
