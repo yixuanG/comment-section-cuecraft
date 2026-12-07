@@ -764,6 +764,19 @@ def test_pre_clear_risk_not_dropped_and_keyword_mismatch_rejected() -> None:
         src_risk.search(prof, "考编 求助", 5)
     assert page_risk.cleared == []  # clear_responses 前即拦截
 
+    # 1b. 若风控响应恰好在 responses() 之后、clear_responses() 排空瞬间到达，也绝不丢失
+    src_race, page_race = _make_source()
+    page_race.sites["/search_result"] = {"api": []}
+    orig_clear = page_race.clear_responses
+
+    def _clear_with_late_risk(part: str = "") -> list[dict[str, Any]]:
+        orig_clear(part)
+        return [_api_resp("/v1/search/notes", None, status=461)]
+
+    page_race.clear_responses = _clear_with_late_risk  # type: ignore[method-assign]
+    with pytest.raises(RiskControl):
+        src_race.search(prof, "考编 求助", 5)
+
     # 2. 首屏筛选响应的 keyword 与当前搜索词不一致 -> 抛 FilterNotApplied
     src_kw1, page_kw1 = _make_source()
     wrong_kw_post = json.dumps(
@@ -888,3 +901,37 @@ def test_visibility_check_expected_comment_id_priority_and_incomplete_truncation
         max_comments=50,
     )
     assert res_complete_nf == "not_found" and cid_nf == ""
+
+    # 4. 缺少任何 has_more/hasMore 分页完结信号时，未命中必须返回 "unknown"
+    no_signal_entry = copy.deepcopy(IMAGE_ENTRY)
+    no_signal_entry["comments"].pop("hasMore", None)
+    no_signal_entry["comments"].pop("has_more", None)
+    page.sites[f"/explore/{IMG_ID}"] = {"state": {"note": no_signal_entry}}
+    res_no_sig, cid_ns, _ = src.check_comment_visibility(
+        CueRef(platform="xiaohongshu", note_id=IMG_ID, xsec_token="TK1"),
+        "没有分页完结信号时未找到的评论",
+        max_comments=50,
+    )
+    assert res_no_sig == "unknown" and cid_ns == ""
+
+    # 5. 指定 expected_comment_id 但该 ID 不在列表中时，即使存在同文其他评论也不得误判 visible
+    same_text_entry = copy.deepcopy(IMAGE_ENTRY)
+    same_text_entry["comments"]["hasMore"] = False
+    page.sites[f"/explore/{IMG_ID}"] = {"state": {"note": same_text_entry}}
+    res_wrong_id, cid_wid, _ = src.check_comment_visibility(
+        CueRef(platform="xiaohongshu", note_id=IMG_ID, xsec_token="TK1"),
+        "最简单就是dms",
+        expected_comment_id="69100000000000000c999999",
+    )
+    assert res_wrong_id == "not_found" and cid_wid == ""
+
+    # 6. 任意 xsec* 字段均被递归剥离
+    dirty = copy.deepcopy(IMAGE_ENTRY["note"])
+    dirty["xsecExtra"] = "SECRET_XSEC_EXTRA"
+    dirty["nested"] = {"xsec_custom_sig": "SECRET_SIG", "url": "https://a.test/x?xsec_foo=BAR&ok=1"}
+    cue_clean = xp.normalize_cue(dirty)
+    raw_dump = json.dumps(cue_clean.raw, ensure_ascii=False)
+    assert "SECRET_XSEC_EXTRA" not in raw_dump
+    assert "SECRET_SIG" not in raw_dump
+    assert "xsec_foo" not in raw_dump
+    assert "ok=1" in raw_dump

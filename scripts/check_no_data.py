@@ -59,14 +59,17 @@ def _scan_bytes(name: str, data: bytes, problems: list[str]) -> None:
             problems.append(f"{name}:{i}：像是登录信息、xsec_token 或密钥")
 
 
-def _scan_name_and_bytes(name: str, data: bytes, problems: list[str]) -> None:
+def _scan_name_and_bytes(
+    name: str, data: bytes, problems: list[str], *, label: str | None = None
+) -> None:
     if name in ALLOWED:
         return
+    display = label or name
     path = Path(name)
     if path.suffix.lower() in FORBIDDEN_SUFFIXES or FORBIDDEN_NAMES.search(name):
-        problems.append(f"{name}：这类数据/图片/配置文件不能进仓库")
+        problems.append(f"{display}：这类数据/图片/配置文件不能进仓库")
         return
-    _scan_bytes(name, data, problems)
+    _scan_bytes(display, data, problems)
 
 
 def _git_blob(spec: str) -> bytes | None:
@@ -118,7 +121,7 @@ def main(argv: list[str] | None = None) -> int:
                 seen_blobs.add(key)
                 blob = _git_blob(f"{commit}:{name}")
                 if blob is not None:
-                    _scan_name_and_bytes(f"{name}@{commit[:8]}", blob, problems)
+                    _scan_name_and_bytes(name, blob, problems, label=f"{name}@{commit[:8]}")
     elif staged_only:
         staged_files = (
             subprocess.run(

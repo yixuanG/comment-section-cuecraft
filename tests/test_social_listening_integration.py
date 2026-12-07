@@ -523,3 +523,10 @@ def test_topic_brief_full_contract_question_dedup_and_mcp_to_sqlite_fallback(
     err_b = capsys.readouterr().err
     assert "topic_brief" in err_b and "降级" in err_b
     assert degraded_brief is not None and degraded_brief["evidence_videos"] == 3
+
+    # 参数边界对齐：max_minutes=0 必抛 CuecraftError；limit=51 截断上限 50
+    with pytest.raises(CuecraftError, match="max_minutes"):
+        sqlite_provider.topic_brief("申论A卷", max_minutes=0)
+    with pytest.raises(CuecraftError, match="top_videos"):
+        sqlite_provider.topic_brief("申论A卷", top_videos=0)
+    assert len(sqlite_provider.search_evidence("申论A卷", limit=51)) <= 50

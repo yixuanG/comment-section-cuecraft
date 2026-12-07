@@ -951,5 +951,53 @@ def test_consecutive_multi_rollback_a_b_c_b_a_and_backup_tamper_rejection(
                 rollback_skill(conn2, cfg2, profile2)
         finally:
             conn2.close()
+
+        # 旧版 A->B->C 无 snapshots/ 时，连续二次回滚 C->B->A 均可通过旧 backup_dir 成功
+        profile3 = KeywordProfile(name="教培", slug="jiaopei", mode="observe")
+        cfg3 = _make_cfg(tmp_path / "legacy_abc", profile3)
+        conn3 = db.connect(cfg3.db_path)
+        try:
+            db.init(conn3)
+            raws = [
+                f"=== SUMMARY ===\n{tag}\n=== FILE: SKILL.md ===\n"
+                f"---\nname: jiaopei\ndescription: {tag}\n---\n# {tag}\n"
+                for tag in ("LA", "LB", "LC")
+            ]
+            dist3 = LLMSkillDistiller(_make_client(raws, []))
+            p_la = dist3.propose(profile3, [sample], current=None)
+            v_la, path_la = save_proposal(conn3, cfg3, profile3, p_la)
+            # 同一秒连续保存两份提案也不碰撞路径
+            v_dup, path_dup = save_proposal(conn3, cfg3, profile3, p_la)
+            assert path_la != path_dup and path_la.is_file() and path_dup.is_file()
+            apply_proposal(conn3, cfg3, profile3, v_la, p_la)
+            sha_la = bundle_sha256(cfg3.skill_dir_for(profile3))
+
+            p_lb = dist3.propose(
+                profile3,
+                [sample],
+                current=load_skill_bundle(cfg3.skill_dir_for(profile3)),
+                base_version_id=v_la,
+            )
+            v_lb, _ = save_proposal(conn3, cfg3, profile3, p_lb)
+            apply_proposal(conn3, cfg3, profile3, v_lb, p_lb)
+            sha_lb = bundle_sha256(cfg3.skill_dir_for(profile3))
+
+            p_lc = dist3.propose(
+                profile3,
+                [sample],
+                current=load_skill_bundle(cfg3.skill_dir_for(profile3)),
+                base_version_id=v_lb,
+            )
+            v_lc, _ = save_proposal(conn3, cfg3, profile3, p_lc)
+            apply_proposal(conn3, cfg3, profile3, v_lc, p_lc)
+
+            # 彻底删除 snapshots/ 模拟 0b38e7f 升级上来的历史
+            shutil.rmtree(cfg3.skill_history_dir / "jiaopei" / "snapshots")
+            rollback_skill(conn3, cfg3, profile3)
+            assert bundle_sha256(cfg3.skill_dir_for(profile3)) == sha_lb
+            rollback_skill(conn3, cfg3, profile3)
+            assert bundle_sha256(cfg3.skill_dir_for(profile3)) == sha_la
+        finally:
+            conn3.close()
     finally:
         conn.close()

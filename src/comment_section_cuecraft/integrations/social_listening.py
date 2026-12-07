@@ -479,6 +479,28 @@ def _compute_hit(platform: str, field: str, text: str, norm_q: str) -> tuple[str
     return source_label, snippet, tag_only
 
 
+def _validate_brief_int(
+    value: int | None, name: str, default: int, low: int, high: int
+) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise CuecraftError(f"{name} 必须是整数")
+    if value < low or value > high:
+        raise CuecraftError(f"{name} 必须在 {low} 到 {high} 之间，收到：{value}")
+    return value
+
+
+def _validate_max_minutes(value: int | None) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise CuecraftError("max_minutes 必须是整数")
+    if value < 1 or value > 600:
+        raise CuecraftError(f"max_minutes 必须在 1 到 600 之间，收到：{value}")
+    return value
+
+
 class SQLiteSocialListeningProvider:
     """兜底通道：即连即关只读访问姐妹项目 SQLite 库（file:<resolved_path>?mode=ro，锁定 v4）。"""
 
@@ -602,12 +624,13 @@ class SQLiteSocialListeningProvider:
             return []
         if platform is not None and platform not in _SL_PLATFORMS:
             return []
+        capped_limit = min(max(1, limit), 50)
 
         with self._open_ro() as conn:
             grouped = self._search_grouped(conn, norm_q, platform)
 
         out: list[EvidenceSnippet] = []
-        for entry in grouped[:limit]:
+        for entry in grouped[:capped_limit]:
             level = _EVIDENCE_LABEL if entry["has_body_evidence"] else _LEAD_LABEL
             hits = [(lbl, snip) for _f, lbl, snip, _tag_only in entry["raw_hits"]]
             out.append(
@@ -640,9 +663,9 @@ class SQLiteSocialListeningProvider:
         if platform is not None and platform not in _SL_PLATFORMS:
             return None
 
-        top_n = 10 if top_videos is None else min(max(1, int(top_videos)), 30)
-        question_n = 15 if questions is None else min(max(0, int(questions)), 50)
-        max_min = None if max_minutes is None else min(max(1, int(max_minutes)), 600)
+        top_n = _validate_brief_int(top_videos, "top_videos", 10, 1, 30)
+        question_n = _validate_brief_int(questions, "questions", 15, 0, 50)
+        max_min = _validate_max_minutes(max_minutes)
 
         with self._open_ro() as conn:
             matched = self._search_grouped(conn, norm_q, platform)

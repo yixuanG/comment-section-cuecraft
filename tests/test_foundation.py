@@ -328,8 +328,20 @@ def test_config_symlink_overlap_nan_and_plaintext_warning(tmp_path: Path) -> Non
         f'[profiles."B"]\nslug = "b"\nskill_dir = "{shared_sd}"\n',
         encoding="utf-8",
     )
-    with pytest.raises(config.ConfigError, match="同一个 Skill 目录"):
+    with pytest.raises(config.ConfigError, match="重合或互为父子"):
         config.load(dup_sd)
+
+    # 4b) 两个分组的 skill_dir 互为父子目录必须拒绝
+    nested_sd = tmp_path / "nested_sd.toml"
+    parent_sd = tmp_path / "parent_skill"
+    nested_sd.write_text(
+        f'data_dir = "{tmp_path / "d2b"}"\nskills_dir = "{tmp_path / "s2b"}"\n'
+        f'[profiles."A"]\nslug = "a"\nskill_dir = "{parent_sd}"\n'
+        f'[profiles."B"]\nslug = "b"\nskill_dir = "{parent_sd / "child"}"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(config.ConfigError, match="重合或互为父子"):
+        config.load(nested_sd)
 
     # 5) 明文 api_key 发出 UserWarning 且不回显密钥值
     secret = "sk-test-never-echo-1234567890"
@@ -523,5 +535,72 @@ def test_db_concurrency_guards_ttl_image_invalidation_and_mark_posted(tmp_path: 
             )
             is None
         )
+
+        # 7) 旧库仅 URL 空壳（空标题/空正文/无图无评但带旧 content_fetched_at）不被 known_ids 跳过
+        stub_id = "690000000000000000000088"
+        db.upsert_cue(
+            conn,
+            Cue(
+                platform="xiaohongshu",
+                note_id=stub_id,
+                url=f"https://www.xiaohongshu.com/explore/{stub_id}",
+                title="",
+                body="",
+                content_fetched_at=12345,
+            ),
+        )
+        assert stub_id not in db.known_ids(conn, "xiaohongshu", [stub_id])
+    finally:
+        conn.close()
+
+
+def test_db_init_linearizes_legacy_forked_observations_on_upgrade(tmp_path: Path) -> None:
+    """回归：旧版 0b38e7f 写入过同父分叉 observations 时，新版 db.init() 必须平滑升级不报错。"""
+    db_file = tmp_path / "legacy_fork.db"
+    conn = db.connect(db_file)
+    try:
+        db.init(conn)
+        # 模拟旧库：删掉唯一索引并写入指向同一父 obs_id 的两条分叉修订
+        conn.execute("DROP INDEX idx_obs_supersedes_unique")
+        cue = Cue(
+            platform="xiaohongshu",
+            note_id="690000000000000000000077",
+            url="https://www.xiaohongshu.com/explore/690000000000000000000077",
+            title="旧库测试帖",
+            content_fetched_at=1000,
+        )
+        db.upsert_cue(conn, cue)
+        db.enqueue(conn, "kaobian", cue.platform, cue.note_id)
+        with db.write_tx(conn):
+            c1 = conn.execute(
+                """INSERT INTO observations (
+                     client_action_id, profile_key, platform, note_id, action, phase,
+                     human_reply, created_at
+                   ) VALUES ('a1','kaobian','xiaohongshu',?,'reply','observe','初版',100)""",
+                (cue.note_id,),
+            )
+            p_id = int(c1.lastrowid)
+            conn.execute(
+                """INSERT INTO observations (
+                     client_action_id, profile_key, platform, note_id, action, phase,
+                     human_reply, supersedes_obs_id, created_at
+                   ) VALUES ('a2','kaobian','xiaohongshu',?,'reply','observe','分叉1',?,101)""",
+                (cue.note_id, p_id),
+            )
+            c3 = conn.execute(
+                """INSERT INTO observations (
+                     client_action_id, profile_key, platform, note_id, action, phase,
+                     human_reply, supersedes_obs_id, created_at
+                   ) VALUES ('a3','kaobian','xiaohongshu',?,'reply','observe','分叉2',?,102)""",
+                (cue.note_id, p_id),
+            )
+            newest_id = int(c3.lastrowid)
+
+        # 升级初始化不得抛 UNIQUE constraint failed
+        db.init(conn)
+        samples = db.training_samples(conn, "kaobian")
+        assert len(samples) == 1
+        assert samples[0].obs_id == newest_id
+        assert samples[0].human_reply == "分叉2"
     finally:
         conn.close()

@@ -13,7 +13,13 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     continue
   fi
   if [ "$remote_sha" = "$ZERO" ] || [ -z "$remote_sha" ]; then
-    RANGE="$local_sha"
+    RANGE="$(git rev-list "$local_sha" --not --remotes 2>/dev/null | tail -n 1)"
+    if [ -n "$RANGE" ]; then
+      RANGE="${RANGE}^..${local_sha}"
+      git rev-parse --verify "${RANGE%%..*}" >/dev/null 2>&1 || RANGE="$local_sha"
+    else
+      RANGE="$local_sha"
+    fi
   else
     RANGE="${remote_sha}..${local_sha}"
   fi

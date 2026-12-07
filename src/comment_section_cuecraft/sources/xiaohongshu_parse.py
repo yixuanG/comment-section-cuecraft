@@ -300,14 +300,14 @@ def card_refs(
 
 def _is_secret_raw_key(key: Any) -> bool:
     kl = str(key).strip().lower()
-    return kl in _SECRET_RAW_KEYS or kl.startswith("_xsec_")
+    return kl in _SECRET_RAW_KEYS or kl.startswith(("xsec", "_xsec"))
 
 
 def _strip_xsec_from_url_str(val: str) -> str:
     if not val.startswith(("http://", "https://")):
         return val
     low = val.lower()
-    if "xsec_token" not in low and "xsec_source" not in low:
+    if "xsec" not in low:
         return val
     parsed = urlparse(val)
     if not parsed.query:

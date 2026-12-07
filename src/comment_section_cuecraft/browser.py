@@ -268,24 +268,56 @@ class Page:
         while (raw := self.ws.recv(0.01)) is not None:
             self._on_event(json.loads(raw))
 
-    def clear_responses(self, part: str = "") -> None:
-        """清空已捕获的历史接口响应，并把此刻仍在途的旧请求标为 pre_cutoff。"""
-        self._drain_pending()
-        if not part:
-            for rid in list(self._finished):
-                self._finished.remove(rid)
-                self._requests.pop(rid, None)
-            for info in self._requests.values():
-                info["pre_cutoff"] = True
-            return
+    def _pop_finished(self, part: str = "") -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
         for rid in list(self._finished):
             info = self._requests.get(rid)
-            if info is not None and part in info["url"]:
-                self._finished.remove(rid)
-                self._requests.pop(rid, None)
+            if info is None or (part and part not in info["url"]):
+                continue
+            self._finished.remove(rid)
+            del self._requests[rid]
+            body = None
+            post_data = info.get("post_data") or ""
+            if not post_data and info.get("has_post_data"):
+                try:
+                    got_post = self.call("Network.getRequestPostData", {"requestId": rid})
+                    post_data = str(got_post.get("postData") or "")
+                except BrowserError:
+                    pass
+            try:
+                got = self.call("Network.getResponseBody", {"requestId": rid})
+                raw = got.get("body") or ""
+                if got.get("base64Encoded"):
+                    raw = base64.b64decode(raw).decode("utf-8", "replace")
+                body = json.loads(raw)
+            except (BrowserError, ValueError):
+                pass
+            item: dict[str, Any] = {
+                "url": info["url"],
+                "method": info.get("method", "GET"),
+                "post_data": post_data,
+                "status": info["status"],
+                "json": body,
+                "nav_gen": info.get("nav_gen", self._nav_gen),
+            }
+            for extra in ("verify", "canceled", "pre_cutoff"):
+                if info.get(extra):
+                    item[extra] = info[extra]
+            if info.get("nav_gen", self._nav_gen) != self._nav_gen:
+                item["pre_cutoff"] = True
+            if info["sent"] < self._newest.get(info["endpoint"], 0):
+                item["superseded"] = True
+            out.append(item)
+        return out
+
+    def clear_responses(self, part: str = "") -> list[dict[str, Any]]:
+        """清空并返回已捕获的历史接口响应，同时把此刻仍在途的旧请求标为 pre_cutoff。"""
+        self._drain_pending()
+        cleared = self._pop_finished(part)
         for info in self._requests.values():
-            if part in info["url"]:
+            if not part or part in info["url"]:
                 info["pre_cutoff"] = True
+        return cleared
 
     def _on_event(self, msg: dict[str, Any]) -> None:
         method, p = msg.get("method"), msg.get("params") or {}
@@ -375,46 +407,7 @@ class Page:
         ):
             self.wait(POLL)
         self.wait(settle)
-        out = []
-        for rid in list(self._finished):
-            info = self._requests.get(rid)
-            if not mine(info):
-                continue
-            self._finished.remove(rid)
-            del self._requests[rid]
-            body = None
-            post_data = info.get("post_data") or ""
-            if not post_data and info.get("has_post_data"):
-                try:
-                    got_post = self.call("Network.getRequestPostData", {"requestId": rid})
-                    post_data = str(got_post.get("postData") or "")
-                except BrowserError:
-                    pass
-            try:
-                got = self.call("Network.getResponseBody", {"requestId": rid})
-                raw = got.get("body") or ""
-                if got.get("base64Encoded"):
-                    raw = base64.b64decode(raw).decode("utf-8", "replace")
-                body = json.loads(raw)
-            except (BrowserError, ValueError):
-                pass
-            item: dict[str, Any] = {
-                "url": info["url"],
-                "method": info.get("method", "GET"),
-                "post_data": post_data,
-                "status": info["status"],
-                "json": body,
-                "nav_gen": info.get("nav_gen", self._nav_gen),
-            }
-            for extra in ("verify", "canceled", "pre_cutoff"):
-                if info.get(extra):
-                    item[extra] = info[extra]
-            if info.get("nav_gen", self._nav_gen) != self._nav_gen:
-                item["pre_cutoff"] = True
-            if info["sent"] < self._newest.get(info["endpoint"], 0):
-                item["superseded"] = True
-            out.append(item)
-        return out
+        return self._pop_finished(part)
 
     def scroll(self, selector: str = "", pixels: int = 1600) -> bool:
         target = f"document.querySelector({json.dumps(selector)})" if selector else "null"

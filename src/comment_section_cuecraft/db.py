@@ -312,6 +312,42 @@ def write_tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         raise
 
 
+def _linearize_legacy_observation_forks(conn: sqlite3.Connection) -> None:
+    """升级旧库时把遗留的同父版本分叉修订按 obs_id 升序串成线性链，确保唯一索引可平滑创建。"""
+    has_obs = (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='observations'"
+        ).fetchone()
+        is not None
+    )
+    if not has_obs:
+        return
+    dup_parents = conn.execute(
+        """SELECT DISTINCT profile_key, platform, note_id
+           FROM observations
+           WHERE supersedes_obs_id IS NOT NULL
+           GROUP BY supersedes_obs_id
+           HAVING COUNT(*) > 1"""
+    ).fetchall()
+    if not dup_parents:
+        return
+    for grp in dup_parents:
+        rows = conn.execute(
+            """SELECT obs_id FROM observations
+               WHERE profile_key=? AND platform=? AND note_id=?
+               ORDER BY obs_id ASC""",
+            (grp["profile_key"], grp["platform"], grp["note_id"]),
+        ).fetchall()
+        prev_id: int | None = None
+        for r in rows:
+            oid = int(r["obs_id"])
+            conn.execute(
+                "UPDATE observations SET supersedes_obs_id=? WHERE obs_id=?",
+                (prev_id, oid),
+            )
+            prev_id = oid
+
+
 def init(conn: sqlite3.Connection) -> None:
     if conn.in_transaction:
         raise RuntimeError("db.init 要在没有未提交改动的连接上调用")
@@ -322,6 +358,8 @@ def init(conn: sqlite3.Connection) -> None:
                 f"库的结构版本是 {current}，比代码认识的 {SCHEMA_VERSION} 新。请更新代码。"
             )
         for stmt in DDL_STATEMENTS:
+            if "idx_obs_supersedes_unique" in stmt:
+                _linearize_legacy_observation_forks(conn)
             conn.execute(stmt)
         conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
@@ -688,16 +726,27 @@ def save_comments(conn: sqlite3.Connection, comments: list[CueComment]) -> int:
 
 
 def known_ids(conn: sqlite3.Connection, platform: str, note_ids: Iterable[str]) -> set[str]:
-    """返回已采集详情或已有正文内容的 note_id（仅导入 URL 空壳且未采详情的除外）。"""
+    """返回已有正文/配图/评论内容的 note_id（仅导入 URL 的空壳条目除外，允许后续补齐详情）。"""
     ids = [nid for nid in note_ids if nid]
     if not ids:
         return set()
     placeholders = ",".join("?" for _ in ids)
     rows = conn.execute(
-        f"""SELECT note_id FROM cues
-            WHERE platform=?
-              AND (content_fetched_at IS NOT NULL OR title != '' OR body != '')
-              AND note_id IN ({placeholders})""",
+        f"""SELECT c.note_id FROM cues c
+            WHERE c.platform=?
+              AND (
+                c.title != ''
+                OR c.body != ''
+                OR EXISTS (
+                    SELECT 1 FROM cue_images ci
+                    WHERE ci.platform=c.platform AND ci.note_id=c.note_id
+                )
+                OR EXISTS (
+                    SELECT 1 FROM cue_comments cc
+                    WHERE cc.platform=c.platform AND cc.note_id=c.note_id
+                )
+              )
+              AND c.note_id IN ({placeholders})""",
         (platform, *ids),
     ).fetchall()
     return {str(r["note_id"]) for r in rows}

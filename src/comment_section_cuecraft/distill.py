@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import tempfile
 import time
+import uuid
 from collections.abc import Sequence
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime
@@ -652,40 +653,43 @@ def save_proposal(
 ) -> tuple[int, Path]:
     """保存提案至 data_dir/skill_history/<slug>/proposals/（不触碰 skills_dir）并记录 proposed。"""
     validate_skill_frontmatter(proposal.bundle.skill_md, expected_slug=profile.slug)
-    proposals_dir = cfg.skill_history_dir / profile.slug / "proposals"
-    proposal_path = _unique_path(proposals_dir, _timestamp_slug(), ".md")
-
     rendered = _render_proposal_markdown(proposal).encode("utf-8")
-    fd, tmp_raw = tempfile.mkstemp(prefix=".tmp_prop_", suffix=".md", dir=proposals_dir)
-    tmp_path = Path(tmp_raw)
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(rendered)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, proposal_path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-
     sha = bundle_sha256(proposal.bundle)
-    version_id = db.create_skill_version(
-        conn,
-        profile_key=profile.slug,
-        slug=profile.slug,
-        kind=proposal.kind,
-        parent_version_id=proposal.base_version_id,
-        status="proposed",
-        content_sha256=sha,
-        proposal_path=str(proposal_path),
-        backup_dir="",
-        sample_count=proposal.sample_count,
-        obs_watermark=proposal.obs_watermark,
-        model=proposal.model,
-        prompt_hash=proposal.prompt_hash,
-        summary=proposal.summary,
-    )
-    return version_id, proposal_path
+    with _skill_lock(cfg, profile):
+        proposals_dir = cfg.skill_history_dir / profile.slug / "proposals"
+        proposals_dir.mkdir(parents=True, exist_ok=True)
+        stem = f"{_timestamp_slug()}_{uuid.uuid4().hex[:8]}"
+        proposal_path = _unique_path(proposals_dir, stem, ".md")
+
+        fd, tmp_raw = tempfile.mkstemp(prefix=".tmp_prop_", suffix=".md", dir=proposals_dir)
+        tmp_path = Path(tmp_raw)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(rendered)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, proposal_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+        version_id = db.create_skill_version(
+            conn,
+            profile_key=profile.slug,
+            slug=profile.slug,
+            kind=proposal.kind,
+            parent_version_id=proposal.base_version_id,
+            status="proposed",
+            content_sha256=sha,
+            proposal_path=str(proposal_path),
+            backup_dir="",
+            sample_count=proposal.sample_count,
+            obs_watermark=proposal.obs_watermark,
+            model=proposal.model,
+            prompt_hash=proposal.prompt_hash,
+            summary=proposal.summary,
+        )
+        return version_id, proposal_path
 
 
 def _write_bundle_to_dir(bundle: SkillBundle, dest_dir: Path, *, expected_slug: str) -> None:
@@ -994,6 +998,20 @@ def rollback_skill(
             backup_raw = str(latest["backup_dir"] or "").strip()
             if backup_raw:
                 restore_src = Path(backup_raw)
+        if restore_src is None:
+            # 兼容旧版未写 snapshots/ 的历史：直接后继版本的 backup_dir 即为旧版备份
+            legacy_rows = conn.execute(
+                """SELECT backup_dir FROM skill_versions
+                   WHERE profile_key=? AND parent_version_id=?
+                     AND kind != 'rollback' AND backup_dir != ''
+                   ORDER BY version_id DESC""",
+                (profile.slug, target_version_id),
+            ).fetchall()
+            for lr in legacy_rows:
+                cand = Path(str(lr["backup_dir"]).strip())
+                if cand.is_dir() and (cand / "SKILL.md").is_file():
+                    restore_src = cand
+                    break
 
         if restore_src is None:
             raise CuecraftError(

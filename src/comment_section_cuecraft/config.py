@@ -205,7 +205,7 @@ def _validate_runtime_paths(cfg: Config) -> None:
     if _is_same_or_within(resolved_skills, cfg.skill_history_dir.resolve()):
         raise ConfigError("skills_dir 不能位于 skill_history 目录内")
 
-    seen_skill_dirs: dict[Path, str] = {}
+    seen_skill_dirs: list[tuple[Path, str]] = []
     for slug, prof in cfg.profiles.items():
         sdir = cfg.skill_dir_for(prof).resolve()
         _ensure_outside_repo(sdir, f'profiles."{prof.name}".skill_dir')
@@ -217,12 +217,13 @@ def _validate_runtime_paths(cfg: Config) -> None:
             raise ConfigError(
                 f'profiles."{prof.name}".skill_dir ({sdir}) 不能位于 skill_history 目录内'
             )
-        if sdir in seen_skill_dirs:
-            other = seen_skill_dirs[sdir]
-            raise ConfigError(
-                f"分组 {slug!r} 与 {other!r} 解析到了同一个 Skill 目录：{sdir}"
-            )
-        seen_skill_dirs[sdir] = slug
+        for other_dir, other_slug in seen_skill_dirs:
+            if _is_same_or_within(sdir, other_dir) or _is_same_or_within(other_dir, sdir):
+                raise ConfigError(
+                    f"分组 {slug!r} ({sdir}) 与 {other_slug!r} ({other_dir}) "
+                    "的 Skill 目录重合或互为父子"
+                )
+        seen_skill_dirs.append((sdir, slug))
 
 
 def _expect_bool(val: Any, key: str, path: Path) -> bool:

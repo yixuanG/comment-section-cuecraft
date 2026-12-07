@@ -228,7 +228,7 @@ class PageLike(Protocol):
     def url(self) -> str: ...
     def eval_json(self, expression: str) -> Any: ...
     def text(self) -> str: ...
-    def clear_responses(self, part: str = "") -> None: ...
+    def clear_responses(self, part: str = "") -> list[dict[str, Any]] | None: ...
     def responses(
         self, part: str, settle: float = 0.5, wait: float = 0.0
     ) -> list[dict[str, Any]]: ...
@@ -395,7 +395,10 @@ class XiaohongshuSource:
             skip_replaced=True,
         )
         self._check_page()
-        self.page.clear_responses("/search/notes")
+        cleared = self.page.clear_responses("/search/notes")
+        if cleared:
+            check_api(cleared, self.logged_in, skip_replaced=True)
+            self._check_page()
         self.throttle.wait()
 
         steps: list[tuple[str, tuple[str, ...]]] = []
@@ -696,18 +699,22 @@ class XiaohongshuSource:
 
         comments_box = (entry.get("comments") if isinstance(entry, dict) else None) or {}
         items: list[dict[str, Any]] = list(comments_box.get("list") or [])
-        has_more = bool(comments_box.get("hasMore") or comments_box.get("has_more"))
+        has_more: bool | None = None
+        if isinstance(comments_box.get("hasMore"), bool):
+            has_more = comments_box["hasMore"]
+        elif isinstance(comments_box.get("has_more"), bool):
+            has_more = comments_box["has_more"]
         for r in api:
             data = (r.get("json") or {}).get("data") or {}
             items.extend(data.get("comments") or [])
-            if "has_more" in data:
-                has_more = bool(data["has_more"])
+            if isinstance(data.get("has_more"), bool):
+                has_more = data["has_more"]
 
         all_comments = normalize_comments(note_id, items, fetched_at=now)
         if comments_top_n <= 0:
-            comments_complete = (not has_more) and len(all_comments) == 0
+            comments_complete = (has_more is False) and len(all_comments) == 0
             comments = []
-        elif has_more:
+        elif has_more is True:
             if len(all_comments) < comments_top_n:
                 exhausted = self._scroll_comments(note_id, items, comments_top_n)
                 all_comments = normalize_comments(note_id, items, fetched_at=now)
@@ -715,8 +722,12 @@ class XiaohongshuSource:
             else:
                 comments_complete = False
             comments = all_comments[:comments_top_n]
-        else:
+        elif has_more is False:
             comments_complete = len(all_comments) <= comments_top_n
+            comments = all_comments[:comments_top_n]
+        else:
+            # 平台未给出任何 has_more/hasMore 完结信号时，绝不断言评论已查全
+            comments_complete = False
             comments = all_comments[:comments_top_n]
 
         self._last_comments_complete[cue.note_id] = comments_complete
@@ -761,10 +772,14 @@ class XiaohongshuSource:
         except (CollectError, BrowserError):
             return "unknown", "", 0.0
 
+        complete = self._last_comments_complete.get(
+            fetched.cue.note_id, self._last_comments_complete.get(prior_nid, False)
+        )
         if want_cid:
             for c in fetched.comments:
                 if c.comment_id == want_cid:
                     return "visible", c.comment_id, 1.0
+            return ("not_found", "", 0.0) if complete else ("unknown", "", 0.0)
 
         best_sim = 0.0
         best_id = ""

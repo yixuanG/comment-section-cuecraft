@@ -732,3 +732,21 @@ def test_download_image_ignores_proxy_env_skips_redirect_body_preserves_sni_and_
             timeout=0.22,
         )
     assert time.monotonic() - started < 1.0
+
+    # 同步 DNS 挂起超过总预算时也必须按时触发 TimeoutError
+    def _stalled_dns(host: str, port: int, *args: Any, **kwargs: Any) -> list[Any]:
+        time.sleep(0.5)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _stalled_dns)
+    dns_start = time.monotonic()
+    with pytest.raises(TimeoutError, match="DNS"):
+        download_image(
+            "https://sns-webpic-qc.xhscdn.com/stalled_dns.png",
+            tmp_path / "dns_timeout",
+            0,
+            allowed_hosts=ALLOWED_HOSTS,
+            max_bytes=1024 * 1024,
+            timeout=0.1,
+        )
+    assert time.monotonic() - dns_start < 0.45

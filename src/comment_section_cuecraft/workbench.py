@@ -142,7 +142,7 @@ def _open_cached_image_fd(
     *,
     max_bytes: int,
 ) -> tuple[int, str] | None:
-    """仅按白名单参数现拼路径，使用 O_NOFOLLOW 打开并对同一 fd 执行 fstat 校验。"""
+    """仅按白名单参数逐级使用 O_DIRECTORY|O_NOFOLLOW + dir_fd 打开并对同一 fd 执行 fstat 校验。"""
     if (
         platform not in PLATFORMS
         or not SAFE_NOTE_ID_RE.fullmatch(note_id)
@@ -159,6 +159,48 @@ def _open_cached_image_fd(
     except OSError:
         return None
 
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    dir_flags = getattr(os, "O_RDONLY", 0) | getattr(os, "O_DIRECTORY", 0) | getattr(
+        os, "O_NOFOLLOW", 0
+    )
+    supports_dir_fd = hasattr(os, "O_DIRECTORY") and os.open in os.supports_dir_fd
+
+    if supports_dir_fd:
+        root_fd: int | None = None
+        plat_fd: int | None = None
+        note_fd: int | None = None
+        try:
+            root_fd = os.open(root, dir_flags)
+            plat_fd = os.open(platform, dir_flags, dir_fd=root_fd)
+            note_fd = os.open(note_id, dir_flags, dir_fd=plat_fd)
+            for ext, mime in _IMAGE_EXT_MIMES:
+                try:
+                    fd = os.open(f"{idx}.{ext}", open_flags, dir_fd=note_fd)
+                except OSError:
+                    continue
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_size < 0 or st.st_size > max_bytes:
+                        os.close(fd)
+                        continue
+                except OSError:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                    continue
+                return fd, mime
+            return None
+        except OSError:
+            return None
+        finally:
+            for dfd in (note_fd, plat_fd, root_fd):
+                if dfd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(dfd)
+
     plat_dir = root / platform
     note_dir = plat_dir / note_id
     try:
@@ -166,12 +208,6 @@ def _open_cached_image_fd(
             return None
     except OSError:
         return None
-
-    open_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-    )
     for ext, mime in _IMAGE_EXT_MIMES:
         candidate = note_dir / f"{idx}.{ext}"
         try:

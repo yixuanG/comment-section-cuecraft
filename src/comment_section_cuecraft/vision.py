@@ -25,6 +25,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -170,9 +171,37 @@ def _is_public_global_ip(raw_ip: str) -> bool:
     return True
 
 
-def _resolve_public_targets(host: str, port: int) -> list[tuple[int, tuple[Any, ...], str]]:
-    """解析域名 DNS 并强校验全部返回 IP 均为公网全局地址（任意一条非公网立即拒绝）。"""
-    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+def _getaddrinfo_with_deadline(
+    host: str, port: int, deadline: float | None
+) -> list[Any]:
+    if deadline is None:
+        return socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    rem = _remaining_timeout(deadline)
+    box: dict[str, Any] = {}
+    done = threading.Event()
+
+    def _worker() -> None:
+        try:
+            box["result"] = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except BaseException as exc:  # noqa: BLE001
+            box["error"] = exc
+        finally:
+            done.set()
+
+    t = threading.Thread(target=_worker, name="cuecraft-dns", daemon=True)
+    t.start()
+    if not done.wait(timeout=rem):
+        raise TimeoutError(f"图片域名 DNS 解析超过总耗时预算：{host}")
+    if "error" in box:
+        raise box["error"]
+    return list(box.get("result") or [])
+
+
+def _resolve_public_targets(
+    host: str, port: int, *, deadline: float | None = None
+) -> list[tuple[int, tuple[Any, ...], str]]:
+    """解析域名 DNS（受总 deadline 约束）并强校验全部返回 IP 均为公网全局地址。"""
+    infos = _getaddrinfo_with_deadline(host, port, deadline)
     if not infos:
         raise ValueError(f"图片域名 DNS 解析未返回任何地址：{host}")
 
@@ -262,9 +291,15 @@ class _PinnedHTTPResponseStream:
 
     def read(self, amt: int = CHUNK_SIZE) -> bytes:
         rem = _remaining_timeout(self._deadline)
+        sock = self._conn.sock or getattr(self._resp, "fp", None)
         if self._conn.sock is not None:
             self._conn.sock.settimeout(rem)
-        return self._resp.read(amt)
+        elif hasattr(sock, "raw") and hasattr(sock.raw, "_sock") and sock.raw._sock is not None:
+            sock.raw._sock.settimeout(rem)
+        data = self._resp.read(amt)
+        if time.monotonic() > self._deadline:
+            raise TimeoutError("图片下载超过总耗时预算")
+        return data
 
     def close(self) -> None:
         if self._closed:
@@ -304,7 +339,7 @@ def _open_pinned_https_stream(
         except ValueError as e:
             raise ValueError(f"图片 URL 端口不合法：{current_url}") from e
 
-        targets = _resolve_public_targets(orig_host, port)
+        targets = _resolve_public_targets(orig_host, port, deadline=deadline)
         path_and_query = parsed.path or "/"
         if parsed.query:
             path_and_query = f"{path_and_query}?{parsed.query}"
