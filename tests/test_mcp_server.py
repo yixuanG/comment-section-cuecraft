@@ -4255,6 +4255,14 @@ def test_r2_b4_png_invalid_ihdr_bit_depth_and_bad_idat_zlib_rejected(
         + _png_chunk(b"IEND", b"")
     )
     assert len(big_valid_png) < 2 * 1024 * 1024
+    # 6. W3C PNG §11.2.3 兼容：合法 1x1 RGB PNG 完整 zlib 流尾随 8 个零字节（CRC 正确）
+    padded_idat_ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    padded_idat_png = (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", padded_idat_ihdr)
+        + _png_chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00") + (b"\x00" * 8))
+        + _png_chunk(b"IEND", b"")
+    )
 
     samples = [
         (0, bad_depth_png, "非法位深兜底OCR"),
@@ -4262,6 +4270,7 @@ def test_r2_b4_png_invalid_ihdr_bit_depth_and_bad_idat_zlib_rejected(
         (2, bad_zlib_png, "坏ZLIB兜底OCR"),
         (3, good_png, "正常1x1图片OCR"),
         (4, big_valid_png, "正常5000x5000图片OCR"),
+        (5, padded_idat_png, "尾随填充IDAT图片OCR"),
     ]
     conn = db.connect(cfg.db_path)
     try:
@@ -4329,6 +4338,11 @@ def test_r2_b4_png_invalid_ihdr_bit_depth_and_bad_idat_zlib_rejected(
     assert big_r["content"][1]["type"] == "image"
     big_meta = json.loads(big_r["content"][0]["text"])
     assert big_meta["width"] == 5000 and big_meta["height"] == 5000
+    pad_r = resps[6]["result"]
+    assert not pad_r.get("isError")
+    assert pad_r["content"][1]["type"] == "image"
+    pad_meta = json.loads(pad_r["content"][0]["text"])
+    assert pad_meta["width"] == 1 and pad_meta["height"] == 1
 
 
 def test_r2_b5_lone_surrogate_jsonrpc_id_rejected_and_session_recovers(

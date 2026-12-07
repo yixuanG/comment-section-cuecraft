@@ -1305,9 +1305,7 @@ def _validate_png_container(data: bytes) -> tuple[int, int] | None:
                     return None
                 if chunk_len > 0:
                     has_idat = True
-                    if check_full_idat:
-                        if decompressor.eof:
-                            return None
+                    if check_full_idat and not decompressor.eof:
                         try:
                             out = decompressor.decompress(chunk_data, _PNG_ZLIB_SLICE_BYTES)
                             total_decompressed += len(out)
@@ -1323,7 +1321,7 @@ def _validate_png_container(data: bytes) -> tuple[int, int] | None:
                                     break
                         except zlib.error:
                             return None
-                        if total_decompressed > expected_raw or decompressor.unused_data:
+                        if total_decompressed > expected_raw:
                             return None
             elif chunk_type == b"IEND":
                 if chunk_len != 0:
@@ -1346,7 +1344,7 @@ def _validate_png_container(data: bytes) -> tuple[int, int] | None:
             total_decompressed += len(tail)
         except zlib.error:
             return None
-        if not decompressor.eof or decompressor.unused_data or total_decompressed != expected_raw:
+        if not decompressor.eof or total_decompressed != expected_raw:
             return None
     return int(width), int(height)
 
