@@ -1,4 +1,4 @@
-"""命令行入口：cuecraft。"""
+"""命令行入口：cuecraft（阶段 0 基础命令，后续命令由各实现模块逐步接入）。"""
 
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "init":
         cfg.data_dir.mkdir(parents=True, exist_ok=True)
         cfg.skills_dir.mkdir(parents=True, exist_ok=True)
+        cfg.skill_history_dir.mkdir(parents=True, exist_ok=True)
         conn = db.connect(cfg.db_path)
         try:
             db.init(conn)
@@ -47,10 +48,13 @@ def main(argv: list[str] | None = None) -> int:
         if not cfg.profiles:
             print("当前配置里还没有任何搜索分组（[profiles.*]）。")
             return 0
-        for name, prof in cfg.profiles.items():
+        for slug, prof in cfg.profiles.items():
             kws = "、".join(prof.keywords) or "（未填关键词）"
-            meta = f"{prof.platform} | {prof.sort_by} | {prof.note_type} | {prof.publish_time}"
-            print(f"- {name} [{meta}]")
+            meta = (
+                f"{prof.platform} | {prof.mode} | {prof.sort_by} | "
+                f"{prof.note_type} | {prof.publish_time}"
+            )
+            print(f"- {prof.name} ({slug}) [{meta}]")
             if prof.description:
                 print(f"  说明：{prof.description}")
             print(f"  关键词（{len(prof.keywords)}）：{kws}")
@@ -69,10 +73,11 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"线索总数：{s['cues']}（待处理 {s['pending']}） | "
             f"人工回复样本：{s['replies']} | 跳过样本：{s['skips']} | "
-            f"已蒸馏 Skill 版本：{s['skills']}"
+            f"已生效 Skill 版本：{s['skills']}"
         )
+        names = "、".join(f"{p.name}({p.slug})" for p in cfg.profiles.values()) or "无"
         print(
-            f"已配置分组：{len(cfg.profiles)}（{'、'.join(cfg.profiles) or '无'}） | "
+            f"已配置分组：{len(cfg.profiles)}（{names}） | "
             f"social-listening 挂接：{'开启' if cfg.social_listening.enabled else '关闭'}"
         )
         return 0

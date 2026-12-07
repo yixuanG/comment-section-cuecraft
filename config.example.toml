@@ -2,46 +2,70 @@
 # 也可以用环境变量 CUECRAFT_CONFIG 指向别的位置。
 # 这份文件不含任何真实账号、Cookie 或密钥；你自己的配置不要提交进仓库。
 
-# SQLite 库、首图缓存、浏览器资料目录和导出结果都放在这里，必须在仓库目录之外。
+# SQLite 库、首图缓存、浏览器资料目录和历史备份都放在这里，必须在仓库目录之外。
 data_dir = "~/comment-section-cuecraft-data"
 
-# 蒸馏出的 Skills 默认存放目录（推荐单独做 Git 版本管理，方便回滚和给其他 Agent 复用）。
+# 蒸馏出的现役 Skills 存放目录（也在仓库之外；提案与旧版备份保存在 data_dir/skill_history/，不污染现役目录）。
 skills_dir = "~/comment-section-cuecraft-data/skills"
 
 [limits]
-comments_top_n = 20          # 每条求助帖抓热度最高的前多少条已有评论（用于判断“是否已被答透”）
+comments_top_n = 20          # 每条求助帖抓热度最高的前多少条已有评论（用于判断是否已被答透）
 max_notes_per_keyword = 20   # 每次每个关键词最多取多少条候选帖
+max_searches_per_run = 20    # 单次运行最多执行几次关键词搜索（防风控预算）
+max_detail_pages_per_run = 40 # 单次运行最多打开多少条详情页
+max_consecutive_failures = 3 # 连续单条失败达到此次数即停批
+stale_abort_after = 3        # 按时间窗口搜索时，连续遇到这么多条超窗旧帖即判定筛选失效并停词
+risk_cooldown_hours = 24     # 触发风控或登录失效后的持久冷却时长（小时），冷却期内需 --force 才允许重跑
+token_ttl_hours = 12         # 临时访问凭证估算有效时长（小时）
 delay_min_seconds = 3.0      # 采集请求之间的随机最小间隔（秒）
 delay_max_seconds = 10.0     # 采集请求之间的随机最大间隔（秒）
 
+[images]
+max_per_note = 3             # 每条帖子最多缓存并识别前几张图片
+max_bytes = 5242880          # 单张图片体积上限（5MB），超过立刻中断下载
+allowed_hosts = ["*.xhscdn.com", "*.xiaohongshu.com"]
+
+[ocr]
+# 读图后端优先级：local（本机 OCR，如 macOS Vision / RapidOCR，零 Token）| llm（视觉模型）| none（关闭）
+backend = "local"
+
+[workbench]
+port = 0                     # 0 表示自动挑本机空闲端口
+
 [browser]
 # 小红书只读找帖使用独立浏览器资料目录（务必用小号登录，与日常发评主号隔离）。
-path = ""          # 留空：依次查找 ego lite、Chrome、Chromium、Edge
-headless = false   # 不建议开：无界面更容易触发风控，且无法手动过验证
+path = ""                    # 留空：依次查找 ego lite、Chrome、Chromium、Edge
+headless = false             # 不建议开：无界面更容易触发风控，且无法手动过验证
 
 [llm]
-# 读图（识别首图文字）、求助初筛、旁观样本蒸馏及第二阶段起草使用任意 OpenAI 兼容接口。
+# 用于旁观样本蒸馏、可选视觉读图及阶段 2 起草（任意 OpenAI 兼容接口，优先本机 magpie）。
 base_url = ""
-api_key = ""
+api_key = ""                 # 推荐留空并改用下面的 api_key_env 从环境变量读取
+api_key_env = ""             # 例如 "MAGPIE_API_KEY" 或 "OPENAI_API_KEY"
 model = ""
-vision_model = ""            # 可选：留空时复用 model；首图含关键信息时用于识别图文文字
-fallback_model = ""          # 主模型限流或过载时切换
+vision_model = ""            # 可选：留空时视觉请求复用 model（视觉请求不会回退到纯文本 fallback_model）
+fallback_model = ""          # 仅用于纯文本请求的主模型限流/过载切换
+max_tokens = 4096
 timeout_seconds = 60
 request_interval = 0.5
 
 [social_listening]
-# 预留接口：与姐妹项目 social-listening-pipeline 对接（未来完整版打包入口）。
-# 第一阶段保持 enabled = false 即可完全独立运行。
+# 预留接口：与姐妹项目 social-listening-pipeline 对接（MCP 优先，SQLite v4 只读直连兜底）。
+# 阶段 1 保持 enabled = false 即可完全独立运行。
 enabled = false
-db_path = ""                 # 可选：指向 social-listening-pipeline 的只读 pipeline.db
-mcp_command = []             # 可选：例如 ["uv", "--directory", "/path/to/social-listening-pipeline", "run", "cpipe", "mcp"]
+mcp_command = []             # 推荐：例如 ["uv", "--directory", "/path/to/social-listening-pipeline", "run", "cpipe", "mcp"]
+db_path = ""                 # 兜底：指向 social-listening-pipeline 的只读 pipeline.db（严格要求 schema v4）
 
 # ============================================================================
-# 自定义搜索分组（支持任意增删；每个分组可绑定独立的关键词、排除词与人设 Skill）
-# MVP 预置以下三组，按需增改关键词即可。
+# 自定义搜索分组（支持任意增删；每个分组用必填的 slug 作为稳定数据库键和 Skill 目录名）
+# mode = "observe" 为阶段 1 纯人工回复 + AI 旁观模式（服务端强制禁止草稿）
+# 等提炼并确认第一版 SKILL.md 后，再手动把该分组改为 mode = "assist" 进入阶段 2。
 # ============================================================================
 
 [profiles."考编"]
+slug = "kaobian"
+mode = "observe"
+account_label = "main"
 description = "公考/事业编/教师编等考编人群的备考、选岗、申论行测与面试真实求助帖"
 platform = "xiaohongshu"
 keywords = [
@@ -52,11 +76,14 @@ keywords = [
     "在职考编 时间安排",
 ]
 exclude = ["机构广告", "内部资料免费领", "打卡第", "卖课"]
-note_type = "all"            # all | image | video（求助帖大量为图文，默认不限）
-sort_by = "latest"           # latest | comprehensive（获客优先抢最新鲜帖）
+note_type = "all"            # all | image | video
+sort_by = "latest"           # latest | comprehensive
 publish_time = "week"        # day | week | half_year | anytime
 
 [profiles."留学择校"]
+slug = "liuxue-zexiao"
+mode = "observe"
+account_label = "main"
 description = "留学申请、院校项目对比、课程难度与选校定位类真实求助帖"
 platform = "xiaohongshu"
 keywords = [
@@ -72,6 +99,9 @@ sort_by = "latest"
 publish_time = "week"
 
 [profiles."白领AI教培"]
+slug = "bailing-ai"
+mode = "observe"
+account_label = "main"
 description = "职场人学习AI工具、AI办公提效、转行/副业技能提升相关真实求助帖"
 platform = "xiaohongshu"
 keywords = [

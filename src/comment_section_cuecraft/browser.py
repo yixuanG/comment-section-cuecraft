@@ -295,6 +295,9 @@ class Page:
                 self._newest[endpoint] = self._sent
                 self._requests[rid] = {
                     "url": request["url"],
+                    "method": request.get("method", "GET"),
+                    "post_data": request.get("postData") or "",
+                    "has_post_data": bool(request.get("hasPostData")),
                     "status": 0,
                     "sent": self._sent,
                     "endpoint": endpoint,
@@ -369,6 +372,13 @@ class Page:
             self._finished.remove(rid)
             del self._requests[rid]
             body = None
+            post_data = info.get("post_data") or ""
+            if not post_data and info.get("has_post_data"):
+                try:
+                    got_post = self.call("Network.getRequestPostData", {"requestId": rid})
+                    post_data = str(got_post.get("postData") or "")
+                except BrowserError:
+                    pass
             try:
                 got = self.call("Network.getResponseBody", {"requestId": rid})
                 raw = got.get("body") or ""
@@ -377,7 +387,13 @@ class Page:
                 body = json.loads(raw)
             except (BrowserError, ValueError):
                 pass
-            item = {"url": info["url"], "status": info["status"], "json": body}
+            item: dict[str, Any] = {
+                "url": info["url"],
+                "method": info.get("method", "GET"),
+                "post_data": post_data,
+                "status": info["status"],
+                "json": body,
+            }
             for extra in ("verify", "canceled", "pre_cutoff"):
                 if info.get(extra):
                     item[extra] = info[extra]
@@ -497,19 +513,11 @@ def launch(
     ]
     if headless:
         args.append("--headless=new")
-    popen_kwargs = (
-        {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
-        if _IS_WINDOWS
-        else {"start_new_session": True}
-    )
-    proc = subprocess.Popen(  # noqa: S603
+    proc = runner.spawn(
         [*args, "about:blank"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        **popen_kwargs,
     )
-    runner._attach_group(proc)
-    runner.register_live(proc)
     ws: WebSocket | None = None
     try:
         deadline = time.monotonic() + timeout

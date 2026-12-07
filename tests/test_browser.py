@@ -68,7 +68,11 @@ def test_page_responses_verify_superseded_and_clear() -> None:
             "method": "Network.requestWillBeSent",
             "params": {
                 "requestId": "r1",
-                "request": {"url": "https://edith.xiaohongshu.com/api/sns/web/v1/search/notes?p=1"},
+                "request": {
+                    "url": "https://edith.xiaohongshu.com/api/sns/web/v1/search/notes?p=1",
+                    "method": "POST",
+                    "postData": '{"sort":"time_descending","note_type":0}',
+                },
             },
         },
         {
@@ -108,6 +112,7 @@ def test_page_responses_verify_superseded_and_clear() -> None:
     got = page.responses("/search/notes", settle=0.0)
     assert len(got) == 2
     assert got[0]["superseded"] is True
+    assert '"time_descending"' in got[0]["post_data"]
     assert got[1]["verify"] == "102"
     assert got[1]["status"] == 461
 

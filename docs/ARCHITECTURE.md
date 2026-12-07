@@ -1,115 +1,59 @@
-# comment-section-cuecraft：架构与模块设计（待评审确认）
+# comment-section-cuecraft：冻结架构与模块契约（经 Claude Opus 5.5 评审确认）
 
-日期：2026-12-07　配套文档：[PRD](PRD.md)、[PLAN](PLAN.md)
-
-本文档定义第一阶段 MVP（含阶段 2 草稿校正与 `social-listening-pipeline` 预留挂接）的完整模块边界、数据契约、风控与安全约束，供架构评审确认后冻结接口并进入具体实现。
+日期：2026-12-07　状态：**已冻结（v1）**　配套文档：[PRD](PRD.md)、[PLAN](PLAN.md)
 
 ---
 
-## 1. 核心定位与非目标
+## 1. 四条硬约束（全部落地为代码/测试防线）
 
-- **阶段 1（默认运行模式 `mode = "observe"`）**：
-  - 程序按自定义关键词分组（预置 `考编`、`留学择校`、`白领AI教培`，可任意增删）只读抓取小红书最新求助帖（同时支持图文与视频），拉取首图/配图与已有热评，并提取图内文字。
-  - **AI 既不发评、也不代写草稿**；全部由人在本机工作台手工起草回复，复制后由主号在小红书原生端发出，AI 全程旁观落库。
-  - 攒够人工回复与跳过样本后，运行 `cuecraft distill --profile <分组>` 提炼出第一版标准 `SKILL.md`（人审确认后才落盘并备份旧版）。
-- **阶段 2（显式切入）**：有了经人审确认的 `SKILL.md` 后，才可运行 `cuecraft draft` 生成草稿；工作台展示草稿供人修改，记录 `AI 初稿 vs 人工终稿` Diff 继续迭代 Skill。
-- **严守非目标**：本阶段仓库内**不包含任何自动发评、自动点赞或自动私信的写操作代码**。
-
----
-
-## 2. 模块划分与依赖方向
-
-```
-src/comment_section_cuecraft/
-├── errors.py            # 统一异常分层（RiskControl / LoginRequired / ItemUnavailable / ...）
-├── models.py            # 统一数据模型（KeywordProfile / Cue / CueComment / Observation / Draft / ...）
-├── interfaces.py        # 扩展协议（CueSource / ImageTextReader / KnowledgeProvider / SkillDistiller）
-├── config.py            # TOML 配置加载与数据目录安全校验
-├── runner.py            # 优雅停止信号、跨平台进程树终止、data_dir 互斥锁
-├── throttle.py          # 单线程随机节流
-├── llm_client.py        # 零依赖 OpenAI 兼容文本/视觉客户端（主备切换、防标签注入）
-├── db.py                # SQLite WAL 存储、迁移、队列查询、状态机与幂等记录
-├── browser.py           # 纯标准库 Chromium CDP 驱动（固定空闲调试端口、无 webdriver 标记、网络响应监听）
-├── sources/
-│   ├── xiaohongshu_parse.py  # 小红书纯函数解析（图文+视频卡片、详情、图片列表、评论、xsec_token）
-│   ├── xiaohongshu.py        # 小红书只读 CDP 采集源（搜索筛选确认生效、防混排、完整风控识别、登录流程）
-│   └── manual.py             # 手工导入单帖（CLI / WebUI 粘贴标题、正文、链接、图片文字）
-├── vision.py            # 本地图片缓存（带安全 Referer）+ 视觉模型读图提取文字
-├── triage.py            # 规则初筛（排除词/评论饱和度/时效性/明显广告降权）+ 可选 LLM 求助打分
-├── collect.py           # 采集编排（互斥锁 + 节流 + 断点/去重 + 读图 + 初筛 + 遇风控即停）
-├── workbench.py         # 本机 127.0.0.1 HTTP 工作台服务（Host/Origin/CSP/随机令牌鉴权 + 本地图片代理）
-├── ui/
-│   └── index.html       # 零构建单文件前端（旁观工作台：原帖+首图+识别文字+热评+纯手工回复/跳过/抽检/手工导入）
-├── distill.py           # 旁观学习与 Diff 蒸馏器（阶段 1 冷启动 + 阶段 2 修改 Diff → SKILL.md 草案与回滚）
-├── drafter.py           # 阶段 2 草稿生成器（加载 SKILL.md + references/ + 可选 KnowledgeProvider）
-├── integrations/
-│   └── social_listening.py   # 预留接口实现：只读打开 social-listening-pipeline SQLite（?mode=ro）或调用 MCP
-└── cli.py               # cuecraft 统一命令行入口
-```
+1. **阶段 1 绝不发评、也不代写草稿**：
+   - 分组粒度 `mode = "observe" | "assist"`，默认 `observe`；
+   - 服务端与数据库双重强制：`observe` 模式下 `/api/draft` 返回 403，`observations` 表 CHECK 约束禁止 `phase='observe'` 带 `draft_id` 或 `draft_visible=1`；
+   - 自动化防线测试 [test_anti_write_guard.py](../tests/test_anti_write_guard.py) 扫描全部 `src/` 源码，禁止出现 `/comment/post`、`Input.insertText`、`Input.dispatchKeyEvent`、`postApiSnsWebV1CommentPost`。
+2. **自定义关键词分组**：
+   - 每个 `[profiles.*]` 必须指定稳定 `slug`（`^[a-z0-9][a-z0-9-]{0,63}$`），数据库主键、Skill 目录和 `SKILL.md` 的 `name` 一律使用 `slug`，展示名可随意更改；
+   - MVP 预置 `kaobian`（考编）、`liuxue-zexiao`（留学择校）、`bailing-ai`（白领AI教培）三组。
+3. **独立仓库 + 预留 `social-listening-pipeline` 接口**：
+   - `cues` 只存平台内容事实（主键 `(platform, note_id)`），并提供只读视图 `v_export_cues`（排除 `manual` 与临时凭证）；
+   - `KnowledgeProvider` 优先通过 MCP stdio 调用姐妹项目 `search_videos` / `topic_brief`，SQLite 直连仅作兜底且严格锁定 `PRAGMA user_version == 4` + `?mode=ro`（即连即关）。
+4. **少用 Token、数据不进仓库、遇风控持久冷却**：
+   - `data_dir`、`skills_dir`、各分组 `skill_dir` 均强制校验位于代码仓库之外；`scripts/check_no_data.py` 拦截数据库、配置、Cookie、密钥、`xsec_token` 及图片缓存；
+   - 触发 `RiskControl` / `LoginRequired` 写入 `risk_cooldowns` 持久冷却（默认 24 小时，除非显式 `--force`）；采集设单次搜索数、详情页数、连续失败数和超窗旧帖中止阈值。
 
 ---
 
-## 3. 几个关键架构决策（请架构评审重点把关）
+## 2. 数据表契约（Schema v1，全外键）
 
-### 决策 A：内容表 `cues` 与分组队列表 `profile_cues` 是否拆分？
-当前初步 `db.py` 把 `profile_name` 和 `triage_status` 直接放在 `cues` 表（主键 `(platform, note_id)`）。
-**拟升级为两层表结构（Schema v2，或在尚未发版前直接定为 v1）**：
-- `cues`：主键 `(platform, note_id)`，只存**平台内容事实**（`domain, url, note_type, title, body, image_urls_json, image_local_paths_json, image_texts_json, tags_json, author_id, author_name, published_at, likes, comments_count, xsec_token, xsec_source, token_observed_at, raw_json, first_seen_at, updated_at`）。完全与 `social-listening-pipeline` 的内容表同构，无业务工作流耦合。
-- `profile_cues`：主键 `(profile_name, platform, note_id)`，存**某个分组/人设对该帖的处理状态**（`source_keyword, triage_status(new/filtered/drafted/approved/handed_off/skipped), triage_score, triage_reason, queued_at, updated_at`）。
-- **收益**：同一条跨领域帖子（如同时命中「考编」和「白领AI教培」）不会互相覆盖状态，且未来多账号/多人设共用一个帖子库时天然支持。
-- `observations`、`drafts`、`deliveries` 均带 `profile_name` 关联到 `(profile_name, platform, note_id)`。
-
-### 决策 B：小红书搜索「按最新 + 图文不限 + 时间范围」防混排策略
-`social-listening-pipeline` 原来的 `_only_videos()` 为了凑视频数量，把点筛选前后的所有卡片都混在一起收下。**在获客场景下这是 bug**：如果未确认筛选生效就把默认「综合」排序里的老爆款混进「最新」队列，会导致工作台排满半年前的帖子。
-**设计方案**：
-1. 打开 `/search_result?keyword=...` 后，先等页面就绪并检查验证/登录墙；
-2. 仅当 `profile.sort_by != "comprehensive"` 或 `profile.note_type != "all"` 或 `profile.publish_time != "anytime"` 时，打开筛选面板并依次点击需要变更的选项（按可见中文标签定位，参照 `xiaohongshu-mcp` / `OpenCLI`）：
-   - 排序依据：`latest` → `最新`，`comprehensive` → `综合`
-   - 笔记类型：`all` → `不限`，`image` → `图文`，`video` → `视频`
-   - 发布时间：`day` → `一天内`，`week` → `一周内`，`half_year` → `半年内`，`anytime` → `不限`
-3. 点击筛选前**清空首屏混排卡片缓存**，并显式等待新发出的非 `superseded` 的 `/search/notes` 响应；若筛选面板未能成功点击或超时未返回筛选后响应，**显式报错或标注 `filter_applied=False` 停止本词（不静默把综合结果伪装成最新结果）**。
-4. `card_refs` 放开 `normal`（图文）与 `video`（视频），按 `note_type` 参数过滤；跳过非笔记卡片（直播、热搜推荐词）。
-5. 详情页 `_load` 保留图文笔记的 `desc`、`imageList`（按顺序取 `urlDefault / urlPre / infoList` 中最稳的高清 URL）、`tagList`、`time`、`interactInfo`、`xsecToken` 与一级评论（并填好二级评论 `parent_id` 如果有）。
-
-### 决策 C：首图缓存与读图（Vision）链路
-小红书图片 CDN 有防盗链（需 `Referer: https://www.xiaohongshu.com/`）且 URL 会过期。
-- 采集时（或通过 `cuecraft read-images` 补跑）按单线程限速将前 `max_images_per_note`（默认 3 张，单张上限 5MB）下载到本地 `data_dir/images/<platform>/<note_id>/<idx>.<ext>`，仅校验图片 MIME/魔数并做路径白名单校验（严格匹配 `[0-9a-fA-F_-]+` 防路径穿越）。
-- `vision.py` 从本地缓存图片转 base64 data URL 发给配置的 OpenAI 兼容视觉模型，要求严格输出 JSON：`{"texts": ["每张图上逐字提取的关键文字"], "summary": "一句话概括图片核心问题"}`。未配置 `llm.base_url` 时优雅跳过不报错，手工导入的 `image_texts` 照常显示。
-- 工作台通过 `GET /api/images/<platform>/<note_id>/<idx>` 本地提供图片，不依赖外链防盗链，也不暴露磁盘任意路径。
-
-### 决策 D：本机工作台（`workbench.py` + `ui/index.html`）安全与交互设计
-- 仅绑定 `127.0.0.1`（默认随机或指定端口），启动生成 24 字节随机 `X-Cuecraft-Token` 注入 HTML `<meta>`：
-  - 所有写接口（`POST`）强校验 `Host`、`Origin`（允许同源或无 Origin）和 `X-Cuecraft-Token`（常量时间比较）；
-  - 响应头统一加 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`X-Frame-Options: DENY`、`Content-Security-Policy`（禁止外站脚本与 iframe 嵌入）；
-  - 所有用户/帖子文本在前端全部使用 `textContent` / DOM 安全构造，**严禁把帖子正文、评论或识别文字拼进 `innerHTML`**（彻底防来自小红书恶意帖子的存储型 XSS！）。
-- `ui/index.html` 采用零构建原生 HTML + CSS + ES Module（或单文件内联），开箱即用无需 Node/npm，且容易测试。
-- **阶段 1 严格约束**：工作台默认处于 `observe` 模式，右栏只显示干净的人工回复输入框 + 备注框 + 「复制并标记已交接」+「跳过原因快选」+「手工导入一条帖子」弹窗；在「已交接」列表支持一键回填公开可见抽检结果（`publicly_verified / shadowbanned / unknown`）。仅在存在 `draft` 记录且开启阶段 2 时才显示「采用草稿」按钮。
-
-### 决策 E：Skill 蒸馏（`distill.py`）的冷启动与 Diff 双模式
-- **模式 1（阶段 1 冷启动蒸馏）**：当目标分组还没有 `SKILL.md` 时，输入该分组的全部（或最近 N 条，默认最多 40 条）`observations`：
-  - 正样本：`原帖标题 + 正文 + 图文字 + 热评 → 人工最终回复 + 人工备注`
-  - 负样本：`原帖标题 + 正文 + 图文字 → 跳过原因 + 人工备注`
-  - 大模型输出标准 JSON 草案：`{"summary": "...", "skill_markdown": "...（含 YAML frontmatter: name, description）...", "references": {"faq.md": "...", "examples.md": "..."}}`。
-- **模式 2（阶段 2 修改 Diff 蒸馏）**：当已存在 `SKILL.md` 且有带 `draft_id` 的校正样本时，把 `(当前 SKILL.md, 多组 AI 初稿 vs 人工终稿 + 备注)` 送给大模型，聚焦归纳“反复被人工改掉的坏习惯与新增领域规则”，输出完整新版 `SKILL.md` 草案与统一文本 Diff。
-- **安全落盘与回滚**：
-  - 默认只打印摘要 + Unified Diff 并把草案写到 `skills_dir/<profile>/.proposals/<ts>.md`，**绝不静默覆盖现役 `SKILL.md`**；
-  - 加 `--apply`（或人在终端/命令确认后）才先将旧 `SKILL.md` 备份到 `skills_dir/<profile>/.backups/<ts>/`，再原子替换（write temp + `os.replace`）并写入 `skill_versions` 表；
-  - 提供 `cuecraft rollback-skill --profile <分组>` 一键回滚到上一备份版本。
-
-### 决策 F：与 `social-listening-pipeline` 的只读挂接（`integrations/social_listening.py`）
-- 配置段 `[social_listening]` 默认 `enabled = false`。
-- 开启后支持两种方式（优先 `db_path`，其次 `mcp_command`）：
-  1. **只读 SQLite 直连**：以 `file:<path>?mode=ro` 打开 `social-listening-pipeline` 的 `pipeline.db`，校验 `PRAGMA user_version >= 4` 和 `search_text` 表存在，执行字面检索返回 `EvidenceSnippet`（标题、博主、平台、发布日期、链接、命中摘录），**绝不写主库**；
-  2. **MCP stdio 子进程调用**：按配置的 `mcp_command` 发送标准 JSON-RPC `initialize` + `tools/call` (`search_videos`) 解析结果。
-- 阶段 2 `drafter.py` 注入证据时强制遵循 `social-listening-pipeline` 的溯源规则（标注平台/博主/日期/链接，且提醒政策数据待核实）。
+已冻结在 [db.py](../src/comment_section_cuecraft/db.py)：
+- `runs`：采集运行记录与停批原因（含 `filter_verified`、`detail_pages`、`stale_count`）。
+- `cues`：平台内容事实（`origin, url, note_type, title, body, tags_json, author_*, published_at, likes, collects, comments_count, shares, raw_json`）；upsert 空值不覆盖非空旧值。
+- `note_access`：小号会话临时 `xsec_token` 独立存表，不导出，**默认不拼入给主号打开原帖的链接**（规避跨账号关联风险）。
+- `cue_images`：按 `(platform, note_id, idx)` 对齐图片 URL、本地相对路径、MIME、体积、SHA256 与 OCR 文本。
+- `cue_comments`：已有热评及二级评论 `parent_id`、`rank`。
+- `profile_cues`：`(profile_key, platform, note_id)` 分组队列状态（`new/filtered/expired/handled_elsewhere/drafted/handed_off/skipped`）与规则初筛打分。
+- `observations`：只追加的旁观样本（`client_action_id UNIQUE` 幂等、`phase`、`draft_visible`、`supersedes_obs_id` 改稿链、CHECK 约束）；`v_effective_observations` 视图只暴露最新有效观察。
+- `deliveries`：一条观察对应一条交接（`obs_id UNIQUE`、`posted_text`、`posted_comment_id`），支持同一主号跨分组自动标记 `handled_elsewhere`（不污染跳过负样本）。
+- `visibility_checks`：只追加的公开可见抽检审计日志（`manual` / `small_account`）。
+- `drafts`：阶段 2 草稿（强绑定 `skill_version_id NOT NULL`）。
+- `skill_versions` & `risk_cooldowns`。
 
 ---
 
-## 4. 请架构评审重点确认的清单
+## 3. 并行实现分块契约（交给 Gemini 4 Carbon High）
 
-1. **Schema 拆分**（`cues` + `profile_cues` vs 单表 `cues`）：是否确认拆成两表？主键、外键和索引有无遗漏？
-2. **小红书筛选防混排与风控边界**：按最新/图文/时间窗口筛选时，点击失败是严格报错停词，还是允许降级告警？`xsec_token` 过期提示与打开原帖的降级体验是否足够？
-3. **本地图片缓存 + Vision 读图**：下载图片走浏览器上下文还是 Python `urllib` + Referer？单帖图片上限、大小限制与防 SSRF/路径穿越边界是否严密？
-4. **本机工作台安全与阶段 1 纯净性**：XSS/CSRF/Host 校验、零构建单文件 HTML、手工导入与公开可见回填交互是否合理？
-5. **蒸馏与阶段 2 边界**：冷启动与 Diff 双模式提示词防注入（原帖内容用 `defuse_tag` 隔离）、备份回滚、`SKILL.md` 输出结构（兼容 WorkBuddy / Claude Code / Codex）有无盲点？
-6. **与 `social-listening-pipeline` 挂接**：只读 SQLite v4 兼容策略和 `KnowledgeProvider` 接口是否足以支撑未来完整版打包？
+骨架（`errors.py`, `models.py`, `interfaces.py`, `config.py`, `runner.py`, `throttle.py`, `llm_client.py`, `browser.py`, `db.py`）已冻结并验收通过，具体业务实现分为清晰互不冲突的模块：
+
+1. **采集与初筛块**：
+   - `sources/xiaohongshu_parse.py` & `sources/xiaohongshu.py`：真浏览器只读采集，`postData` 严格核验搜索筛选（未通过抛 `FilterNotApplied`、零入队），支持 `all/image/video`、图文图片提取、`rednote.com`、`known_ids` 预去重、`stale_abort_after` 连续超窗停词、`login` 小号扫码登录。
+   - `sources/manual.py`：手工导入（支持识别真实链接 `note_id` 或纯文本 `platform="manual", note_id="m_<uuid>"`）。
+   - `triage.py`：阶段 1 规则初筛（只打标签与排序权重、排除词入 `filtered` 分栏，不隐藏帖子不污染负样本）。
+   - `collect.py`：采集编排（浏览器资料目录互斥锁 + 冷却期校验 + 预算控制 + 遇风控写入冷却即停 + 可选图片下载与 OCR）。
+2. **图片缓存与读图块**：
+   - `vision.py`：纯 `urllib` + `Referer: https://www.xiaohongshu.com/` 无 Cookie 安全下载（仅 HTTPS + host 白名单 + 逐跳重定向校验 + 5MB 分块限额 + JPEG/PNG/WEBP/GIF 魔数校验 + 服务端推导扩展名 + 相对路径落库）；`ImageTextReader` 后端支持 `local`（macOS Vision / 可选本地 OCR，无则降级提示）/ `llm`（视觉模型逐张对齐返回）/ `none`。
+3. **本机工作台块**：
+   - `workbench.py` + `ui/index.html` + `ui/app.js`：仅绑 `127.0.0.1`；所有请求校验 Host；读/写 `/api/*` 均走 POST + Origin + `X-Cuecraft-Token`；图片走 `GET /img/<platform>/<note_id>/<idx>?t=<token>`（按参数现拼路径 + CORP `same-origin` + `Sec-Fetch-Site`）；严格 CSP（无内联脚本、`img-src 'self' blob:`）；前端全用 `textContent` 防 XSS；`client_action_id` 幂等先写库再复制；`observe` 模式服务端强制 403 拒绝草稿。
+4. **蒸馏、阶段 2 草稿、姐妹项目挂接与 CLI 块**：
+   - `distill.py`：冷启动 & 修改 Diff 双模式蒸馏，全量 `<`/`>` 转全角防注入，规则截断 + 跳过原因分层采样，分隔块输出（`=== FILE: SKILL.md ===`），本地 `difflib` 算 Diff，提案与备份放 `data_dir/skill_history/<slug>/`，原子替换 + SHA256 校验回滚，范例脱敏。
+   - `drafter.py`：阶段 2 草稿器（仅 `profile.mode == "assist"` 且已有 `applied` Skill 时运行），附带 `KnowledgeProvider` 证据与溯源提醒。
+   - `integrations/social_listening.py`：MCP stdio 主通道（`initialize` → `notifications/initialized` → `tools/call`，独立排空 stderr、超时与进程树清理）+ SQLite `?mode=ro` 严格 v4 兜底（即连即关）。
+   - `cli.py`：完整命令 wiring（`init / profiles / status / login / fetch / import-cue / read-images / ui / distill / rollback-skill / draft / check-visibility`）。

@@ -44,6 +44,13 @@ def test_secret_token_caught(tmp_path: Path) -> None:
     assert code == 1 and "登录信息" in out
 
 
+def test_xsec_token_and_image_files_caught(tmp_path: Path) -> None:
+    code1, _ = _check(tmp_path, {"note.txt": "xsec_token=ABcDef1234567890_+/=\n"})
+    assert code1 == 1
+    code2, _ = _check(tmp_path, {"cache/0.webp": "fake"})
+    assert code2 == 1
+
+
 def test_source_file_with_cookie_in_name_is_fine(tmp_path: Path) -> None:
     code, out = _check(tmp_path, {"nested/cookie_helper.py": "x = 1\n"})
     assert code == 0, out

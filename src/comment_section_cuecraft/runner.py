@@ -1,10 +1,4 @@
-"""跨平台进程控制、优雅停止与本机数据目录互斥锁。
-
-沿用 social-listening-pipeline 的设计：
-- 信号处理只置位布尔标志并终止登记在册的外部子进程，避免在信号回调里操作锁或抛异常。
-- Windows 使用 Job Object 管理整棵子进程树，POSIX 使用独立进程组。
-- 对 data_dir 使用 filelock 互斥锁，避免多个采集/登录进程同时争抢同一浏览器资料目录。
-"""
+"""跨平台进程控制、优雅停止、统一子进程启动与浏览器资料目录互斥锁。"""
 
 from __future__ import annotations
 
@@ -14,13 +8,14 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 from filelock import FileLock, Timeout
 
-from .errors import CollectError
+from .errors import LockBusy
 
 _IS_WINDOWS = sys.platform == "win32"
 _POLL_SECONDS = 0.2
@@ -88,19 +83,47 @@ def install_signal_handlers() -> Iterator[None]:
 
 @contextmanager
 def exclusive_lock(lock_path: Path, *, timeout: float = 0.0, label: str = "任务") -> Iterator[None]:
-    """本机跨进程互斥锁，防止两个进程同时打开同一浏览器资料目录。"""
+    """按平台浏览器资料目录加跨进程互斥锁，冲突抛出 LockBusy。"""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     lock = FileLock(str(lock_path))
     try:
         lock.acquire(timeout=timeout)
     except Timeout as e:
-        raise CollectError(
-            f"另一个{label}正在运行（锁文件被占用：{lock_path}）。请等待它结束或关闭后再试。"
+        raise LockBusy(
+            f"另一个{label}正在占用同一个浏览器资料目录（锁文件：{lock_path}）。请等待它结束后再试。"
         ) from e
     try:
         yield
     finally:
         lock.release()
+
+
+def spawn(args: Sequence[str], **kwargs: Any) -> subprocess.Popen:
+    """统一启动外部子进程：自动建独立进程组/Job Object 并登记到停止清理清单。"""
+    check_stop()
+    popen_kwargs = dict(kwargs)
+    if _IS_WINDOWS:
+        flags = int(popen_kwargs.get("creationflags", 0))
+        popen_kwargs["creationflags"] = flags | subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(list(args), **popen_kwargs)  # noqa: S603
+    _attach_group(proc)
+    register_live(proc)
+    return proc
+
+
+def cleanup_proc(proc: subprocess.Popen) -> None:
+    """终止进程树并从登记表中移除。"""
+    try:
+        _kill_group(proc)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    finally:
+        unregister_live(proc)
+        _release_group(proc)
 
 
 def register_live(proc: subprocess.Popen) -> None:
