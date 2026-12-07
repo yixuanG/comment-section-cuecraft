@@ -796,3 +796,41 @@ def test_download_image_ignores_proxy_env_skips_redirect_body_preserves_sni_and_
             timeout=0.16,
         )
     assert time.monotonic() - t_trickle < 0.35
+
+    # chunked 分块长度行逐字节分段滴流（如 '1' -> '0' -> '\r' -> '\n'）同样必须在 160ms 内硬截止
+    def _connect_chunk_line_trickle(self: _PinnedHTTPSConnection) -> None:
+        def _serve_chunk_line(srv_sock: socket.socket) -> None:
+            try:
+                req_raw = b""
+                while b"\r\n\r\n" not in req_raw:
+                    chunk = srv_sock.recv(4096)
+                    if not chunk:
+                        break
+                    req_raw += chunk
+                srv_sock.sendall(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                )
+                # 先送合法 PNG 首块，再在第二块的长度行逐字节慢速滴流
+                srv_sock.sendall(f"{len(PNG_BYTES[:16]):x}\r\n".encode() + PNG_BYTES[:16] + b"\r\n")
+                for piece in (b"1", b"0", b"\r", b"\n", b"\x00" * 16, b"\r\n", b"0\r\n\r\n"):
+                    time.sleep(0.05)
+                    srv_sock.sendall(piece)
+            except OSError:
+                pass
+            finally:
+                srv_sock.close()
+
+        _attach_wire_server(self, _serve_chunk_line)
+
+    monkeypatch.setattr(_PinnedHTTPSConnection, "connect", _connect_chunk_line_trickle)
+    t_chunk = time.monotonic()
+    with pytest.raises(TimeoutError):
+        download_image(
+            "https://sns-webpic-qc.xhscdn.com/chunk_line_trickle.png",
+            tmp_path / "chunk_line_timeout",
+            0,
+            allowed_hosts=ALLOWED_HOSTS,
+            max_bytes=1024 * 1024,
+            timeout=0.16,
+        )
+    assert time.monotonic() - t_chunk < 0.25

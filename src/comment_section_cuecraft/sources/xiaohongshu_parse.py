@@ -304,7 +304,8 @@ def _is_secret_raw_key(key: Any) -> bool:
 
 
 def _strip_xsec_from_url_str(val: str) -> str:
-    if not val.startswith(("http://", "https://")) or "?" not in val:
+    low = val.lower()
+    if not low.startswith(("http://", "https://", "//")) or "?" not in val:
         return val
     parsed = urlparse(val)
     if not parsed.query:

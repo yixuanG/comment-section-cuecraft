@@ -932,6 +932,8 @@ def test_visibility_check_expected_comment_id_priority_and_incomplete_truncation
         "xsec_custom_sig": "SECRET_SIG",
         "url": "https://a.test/x?xsec_foo=BAR&ok=1",
         "encoded_url": "https://a.test/y?%78sec_token=ENC_SECRET&%58sec_src=ENC_SRC&keep=yes",
+        "upper_url": "HTTPS://a.test/z?%78sec_token=UPPER_SECRET&ok=2",
+        "mixed_url": "HtTpS://a.test/w?%78sec_token=MIXED_SECRET&ok=3",
     }
     cue_clean = xp.normalize_cue(dirty)
     raw_dump = json.dumps(cue_clean.raw, ensure_ascii=False)
@@ -940,4 +942,7 @@ def test_visibility_check_expected_comment_id_priority_and_incomplete_truncation
     assert "xsec_foo" not in raw_dump
     assert "ENC_SECRET" not in raw_dump
     assert "ENC_SRC" not in raw_dump
+    assert "UPPER_SECRET" not in raw_dump
+    assert "MIXED_SECRET" not in raw_dump
     assert "ok=1" in raw_dump and "keep=yes" in raw_dump
+    assert "ok=2" in raw_dump and "ok=3" in raw_dump

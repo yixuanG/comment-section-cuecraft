@@ -16,6 +16,7 @@ import hashlib
 import http.client
 import importlib
 import importlib.util
+import io
 import ipaddress
 import os
 import shutil
@@ -270,6 +271,101 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             raise
 
 
+class _DeadlineRawIO(io.RawIOBase):
+    """每次底层 socket.recv_into 前强制刷新剩余 deadline 超时，封堵分块长度行与慢速滴流。"""
+
+    def __init__(self, owner: _DeadlineSocket, deadline: float) -> None:
+        self._owner = owner
+        self._sock = owner._sock
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int:
+        rem = _remaining_timeout(self._deadline)
+        self._sock.settimeout(rem)
+        n = int(self._sock.recv_into(b))
+        if time.monotonic() > self._deadline:
+            raise TimeoutError("图片下载超过总耗时预算")
+        return n
+
+    def close(self) -> None:
+        if not self.closed:
+            super().close()
+            self._owner._release_io_ref()
+
+
+class _DeadlineSocket:
+    """套接字代理：确保状态行、响应头、chunked 长度行与正文每次系统调用均受总 deadline 约束。"""
+
+    def __init__(self, sock: Any, deadline: float) -> None:
+        self._sock = sock
+        self._deadline = deadline
+        self._io_refs = 0
+        self._closed = False
+
+    def _release_io_ref(self) -> None:
+        self._io_refs = max(0, self._io_refs - 1)
+        if self._closed and self._io_refs == 0:
+            self._sock.close()
+
+    def makefile(
+        self,
+        mode: str = "r",
+        buffering: int | None = None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        if "b" in mode and "r" in mode and "w" not in mode:
+            self._io_refs += 1
+            raw = _DeadlineRawIO(self, self._deadline)
+            if buffering == 0:
+                return raw
+            buf_size = (
+                buffering
+                if (isinstance(buffering, int) and buffering > 0)
+                else io.DEFAULT_BUFFER_SIZE
+            )
+            return io.BufferedReader(raw, buffer_size=buf_size)
+        return self._sock.makefile(mode, buffering, *args, **kwargs)
+
+    def sendall(self, data: Any, *args: Any) -> None:
+        rem = _remaining_timeout(self._deadline)
+        self._sock.settimeout(rem)
+        self._sock.sendall(data, *args)
+        if time.monotonic() > self._deadline:
+            raise TimeoutError("图片下载超过总耗时预算")
+
+    def recv(self, bufsize: int, *args: Any) -> bytes:
+        rem = _remaining_timeout(self._deadline)
+        self._sock.settimeout(rem)
+        data = self._sock.recv(bufsize, *args)
+        if time.monotonic() > self._deadline:
+            raise TimeoutError("图片下载超过总耗时预算")
+        return data
+
+    def recv_into(self, buffer: Any, *args: Any) -> int:
+        rem = _remaining_timeout(self._deadline)
+        self._sock.settimeout(rem)
+        n = int(self._sock.recv_into(buffer, *args))
+        if time.monotonic() > self._deadline:
+            raise TimeoutError("图片下载超过总耗时预算")
+        return n
+
+    def settimeout(self, timeout: float | None) -> None:
+        rem = _remaining_timeout(self._deadline)
+        self._sock.settimeout(rem if timeout is None else min(float(timeout), rem))
+
+    def close(self) -> None:
+        self._closed = True
+        if self._io_refs <= 0:
+            self._sock.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sock, name)
+
+
 class _PinnedHTTPResponseStream:
     """绑定全局 deadline 的流式图片响应包装器，确保分块读取全过程共享同一总超时预算。"""
 
@@ -373,6 +469,8 @@ def _open_pinned_https_stream(
             )
             try:
                 candidate.connect()
+                if candidate.sock is not None and not isinstance(candidate.sock, _DeadlineSocket):
+                    candidate.sock = _DeadlineSocket(candidate.sock, deadline)
                 conn = candidate
                 break
             except TimeoutError:
