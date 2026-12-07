@@ -12,7 +12,19 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import __version__, collect, config, db, distill, drafter, runner, vision, workbench
+from . import (
+    __version__,
+    collect,
+    config,
+    db,
+    distill,
+    drafter,
+    mcp_config,
+    mcp_server,
+    runner,
+    vision,
+    workbench,
+)
 from .errors import (
     BrowserError,
     CuecraftError,
@@ -209,6 +221,48 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_clear = sub.add_parser("clear-cooldown", help="手动清除指定平台的风控/登录冷却记录")
     p_clear.add_argument("--platform", required=True, help="目标平台名称（如 xiaohongshu）")
+
+    p_mcp = sub.add_parser("mcp", help="启动本机 MCP stdio 协议服务（默认 read-only 只读模式）")
+    p_mcp.add_argument(
+        "--config",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="指定配置文件路径（覆盖顶层 --config 与 CUECRAFT_CONFIG）",
+    )
+    p_mcp.add_argument(
+        "--mode",
+        choices=mcp_config.MODES,
+        default="read-only",
+        help="权限模式：read-only（默认，仅开放 8 个读工具）或 workbench（开放全部 13 个工具）",
+    )
+
+    p_mcp_cfg = sub.add_parser(
+        "mcp-config",
+        help="生成各客户端（Harness）接入本机 MCP 服务的配置片段（只打印到 stdout，不写文件）",
+    )
+    p_mcp_cfg.add_argument(
+        "--config",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="指定配置文件路径（生成绝对路径写入启动参数）",
+    )
+    p_mcp_cfg.add_argument(
+        "--mode",
+        choices=mcp_config.MODES,
+        default="read-only",
+        help="权限模式：read-only（默认）或 workbench",
+    )
+    p_mcp_cfg.add_argument(
+        "--format",
+        choices=mcp_config.FORMATS,
+        default="json",
+        help="目标客户端配置格式（默认 json）",
+    )
+    p_mcp_cfg.add_argument(
+        "--name",
+        default="cuecraft",
+        help="注册到客户端的 MCP 服务名称（默认 cuecraft）",
+    )
 
     return p
 
@@ -1001,8 +1055,38 @@ def _cmd_clear_cooldown(cfg: config.Config, args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_mcp_config(args: argparse.Namespace) -> int:
+    target = (args.config if args.config is not None else config.config_path()).expanduser()
+    try:
+        rendered = mcp_config.render_mcp_config(
+            target,
+            fmt=args.format,
+            mode=args.mode,
+            name=args.name,
+        )
+    except ValueError as e:
+        print(f"参数错误：{e}", file=sys.stderr)
+        return 2
+    print(rendered)
+    print(f"# 提示：{mcp_config.paste_hint(args.format)}", file=sys.stderr)
+    if not target.is_file():
+        print(
+            f"# 警告：配置文件尚不存在（{target}），使用前请先创建配置并运行 cuecraft init。",
+            file=sys.stderr,
+        )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    if args.cmd == "mcp":
+        mcp_argv: list[str] = ["--mode", str(args.mode)]
+        if args.config is not None:
+            mcp_argv.extend(["--config", str(args.config)])
+        return mcp_server.main(mcp_argv)
+    if args.cmd == "mcp-config":
+        return _cmd_mcp_config(args)
+
     try:
         cfg = config.load(args.config)
     except config.ConfigError as e:

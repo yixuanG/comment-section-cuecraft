@@ -11,6 +11,7 @@ dependencies = [
 
 [project.scripts]
 cuecraft = "comment_section_cuecraft.cli:main"
+cuecraft-mcp = "comment_section_cuecraft.mcp_server:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6"]

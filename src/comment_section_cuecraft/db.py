@@ -288,6 +288,38 @@ def connect(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+def connect_existing(db_path: Path, *, readonly: bool = True) -> sqlite3.Connection:
+    """打开已初始化的现有 SQLite 库（绝不新建目录/空库，绝不执行静默迁移）。
+
+    注意：对 WAL 库使用 mode=rw 配合 PRAGMA query_only=ON，避免 checkpoint 清理
+    -wal/-shm 后在部分 SQLite 构建下以 mode=ro 报 unable to open database file。
+    """
+    if not db_path.is_file():
+        raise FileNotFoundError("数据库还没初始化，在终端运行 cuecraft init。")
+    uri = f"{db_path.resolve().as_uri()}?mode=rw"
+    conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA foreign_keys=ON")
+        if readonly:
+            conn.execute("PRAGMA query_only=ON")
+        current = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if current < SCHEMA_VERSION:
+            raise SchemaMismatch(
+                f"库的结构版本是 {current}，低于当前代码要求的 {SCHEMA_VERSION}。"
+                "请先在终端运行一次 cuecraft status 完成升级。"
+            )
+        if current > SCHEMA_VERSION:
+            raise SchemaMismatch(
+                f"库的结构版本是 {current}，比代码认识的 {SCHEMA_VERSION} 新。请更新代码。"
+            )
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
 @contextmanager
 def write_tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     """显式 BEGIN IMMEDIATE 写事务；若已在事务中则用 SAVEPOINT 嵌套。"""
@@ -1231,26 +1263,33 @@ def training_samples(
     profile_key: str,
     *,
     since_obs_id: int = 0,
+    before_obs_id: int | None = None,
     limit: int = 40,
 ) -> list[TrainingSample]:
     """从 v_effective_observations 读取最新有效学习样本（自动关联原帖、OCR文字、热评与草稿）。
 
     若主号在 App 端修改了实际发出正文（deliveries.posted_text），优先以 posted_text 为准。
     """
+    where = ["o.profile_key = ?", "o.obs_id > ?"]
+    params: list[Any] = [profile_key, since_obs_id]
+    if before_obs_id is not None:
+        where.append("o.obs_id < ?")
+        params.append(before_obs_id)
+    params.append(limit)
     rows = conn.execute(
-        """SELECT o.obs_id, o.action, o.phase, o.human_reply, o.skip_reason, o.human_note,
-                  o.platform, o.note_id,
-                  d.draft_text,
-                  deliv.posted_text,
-                  c.title, c.body
-           FROM v_effective_observations o
-           JOIN cues c ON c.platform=o.platform AND c.note_id=o.note_id
-           LEFT JOIN drafts d ON d.draft_id = o.draft_id
-           LEFT JOIN deliveries deliv ON deliv.obs_id = o.obs_id
-           WHERE o.profile_key = ? AND o.obs_id > ?
-           ORDER BY o.obs_id DESC
-           LIMIT ?""",
-        (profile_key, since_obs_id, limit),
+        f"""SELECT o.obs_id, o.action, o.phase, o.human_reply, o.skip_reason, o.human_note,
+                   o.platform, o.note_id,
+                   d.draft_text,
+                   deliv.posted_text,
+                   c.title, c.body
+            FROM v_effective_observations o
+            JOIN cues c ON c.platform=o.platform AND c.note_id=o.note_id
+            LEFT JOIN drafts d ON d.draft_id = o.draft_id
+            LEFT JOIN deliveries deliv ON deliv.obs_id = o.obs_id
+            WHERE {' AND '.join(where)}
+            ORDER BY o.obs_id DESC
+            LIMIT ?""",
+        params,
     ).fetchall()
     samples: list[TrainingSample] = []
     for r in reversed(rows):

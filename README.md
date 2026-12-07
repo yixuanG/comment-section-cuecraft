@@ -22,6 +22,8 @@
 - [需求文档（PRD）](docs/PRD.md)
 - [冻结架构与模块契约（ARCHITECTURE）](docs/ARCHITECTURE.md)
 - [开发计划（PLAN）](docs/PLAN.md)
+- [工作台与旁观学习使用指南](docs/工作台与旁观学习指南.md)
+- [MCP 接入指南](docs/MCP接入指南.md)
 - [小红书只读找帖与风控说明](docs/小红书.md)
 - [参与开发（CONTRIBUTING）](CONTRIBUTING.md)
 - [配置示例](config.example.toml)
@@ -52,6 +54,9 @@ uv run cuecraft apply-skill --profile kaobian --version 1
 
 # 5. 进入阶段 2：在 config.toml 将该分组改为 mode = "assist"，按现役 Skill 生成草稿供人工校正
 uv run cuecraft draft --profile kaobian
+
+# 6. 可选：生成 MCP 配置接入 Claude Code / Codex / Cursor / WorkBuddy / T3 Code
+uv run cuecraft mcp-config --format json --mode read-only
 ```
 
 ## 常用命令速查
@@ -72,6 +77,8 @@ uv run cuecraft draft --profile kaobian
 | `cuecraft draft --profile <slug\|名称>` | 阶段 2（仅 `mode = "assist"` 且已有生效 Skill）批量或按 `--note-id` 生成回复草稿 |
 | `cuecraft verify-visibility` | 用采集小号只读抽检已交接/已发出评论在原帖下是否公开可见（写入 `visibility_checks`） |
 | `cuecraft clear-cooldown --platform <平台>` | 人工确认恢复后手动清除指定平台的风控或登录冷却保护记录 |
+| `cuecraft mcp` / `cuecraft-mcp` | 启动本机 MCP stdio 协议服务（默认 `--mode read-only`，可选 `--mode workbench` 与 `--config`） |
+| `cuecraft mcp-config` | 生成 Claude Code、Codex、Cursor、Claude Desktop、WorkBuddy、OpenCode、Windsurf 等客户端的 MCP 接入配置 |
 
 ## 安全与合规边界
 
