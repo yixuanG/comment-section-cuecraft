@@ -11,7 +11,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlunparse
 
 from ..models import NOTE_TYPES, Cue, CueComment, CueImage, CueRef, KeywordProfile
 
@@ -20,11 +20,13 @@ HOME = "https://www.xiaohongshu.com"
 
 _ID = r"[0-9a-f]{24}"
 _NOTE_IN_URL = re.compile(
-    rf"/(?:explore|discovery/item|user/profile/{_ID})/({_ID})(?![0-9a-f])",
+    rf"/(?:explore|discovery/item|item|user/profile/{_ID})/({_ID})(?![0-9a-f])",
     re.IGNORECASE,
 )
 _BARE = re.compile(_ID, re.IGNORECASE)
 _URL_IN_TEXT = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+_XHS_ROOT_DOMAINS = ("xiaohongshu.com", "rednote.com")
+_SECRET_RAW_KEYS = frozenset({"xsectoken", "xsec_token", "xsecsource", "xsec_source"})
 
 
 def get(d: Any, *names: str) -> Any:
@@ -45,22 +47,46 @@ def _extract_url_candidate(ref: str) -> str:
     return text
 
 
+def _is_xhs_host(host: str) -> bool:
+    h = host.strip().lower().rstrip(".")
+    if not h:
+        return False
+    return any(h == root or h.endswith("." + root) for root in _XHS_ROOT_DOMAINS)
+
+
 def note_id_from(ref: str) -> str | None:
-    """从链接、分享文案或 24 位十六进制编号提取笔记 ID；短链或主页链接返回 None。"""
+    """从链接、分享文案或 24 位十六进制编号提取笔记 ID；无关域名、短链或主页链接返回 None。"""
     text = str(ref or "").strip()
     if not text:
         return None
     if _BARE.fullmatch(text):
         return text.lower()
     candidate = _extract_url_candidate(text)
-    m = _NOTE_IN_URL.search(urlparse(candidate).path)
+    parsed = urlparse(candidate)
+    if parsed.scheme or parsed.netloc:
+        if parsed.scheme.lower() not in ("http", "https"):
+            return None
+        if not _is_xhs_host(parsed.hostname or ""):
+            return None
+    else:
+        if not parsed.path.startswith("/"):
+            return None
+    m = _NOTE_IN_URL.search(parsed.path)
     return m.group(1).lower() if m else None
 
 
 def token_from(ref: str) -> tuple[str, str]:
-    """从链接提取 (xsec_token, xsec_source)，未携带则返回 ('', '')。"""
-    candidate = _extract_url_candidate(str(ref or ""))
-    q = parse_qs(urlparse(candidate).query)
+    """从链接提取 (xsec_token, xsec_source)，未携带或非小红书域名则返回 ('', '')。"""
+    candidate = _extract_url_candidate(str(ref or "").strip())
+    if not candidate:
+        return "", ""
+    parsed = urlparse(candidate)
+    if parsed.scheme or parsed.netloc:
+        if parsed.scheme.lower() not in ("http", "https") or not _is_xhs_host(
+            parsed.hostname or ""
+        ):
+            return "", ""
+    q = parse_qs(parsed.query)
     return (q.get("xsec_token") or [""])[0], (q.get("xsec_source") or [""])[0]
 
 
@@ -272,13 +298,49 @@ def card_refs(
     return [by_id[nid] for nid in ordered_ids]
 
 
+def _is_secret_raw_key(key: Any) -> bool:
+    kl = str(key).strip().lower()
+    return kl in _SECRET_RAW_KEYS or kl.startswith("_xsec_")
+
+
+def _strip_xsec_from_url_str(val: str) -> str:
+    if not val.startswith(("http://", "https://")):
+        return val
+    low = val.lower()
+    if "xsec_token" not in low and "xsec_source" not in low:
+        return val
+    parsed = urlparse(val)
+    if not parsed.query:
+        return val
+    pairs = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+        if not _is_secret_raw_key(k)
+    ]
+    return urlunparse(parsed._replace(query=urlencode(pairs)))
+
+
+def _sanitize_raw_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            str(k): _sanitize_raw_value(v)
+            for k, v in value.items()
+            if not _is_secret_raw_key(k)
+        }
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_raw_value(item) for item in value]
+    if isinstance(value, str):
+        return _strip_xsec_from_url_str(value)
+    return value
+
+
 def normalize_cue(
     note: dict[str, Any],
     *,
     origin: str = "www.xiaohongshu.com",
     fetched_at: int | None = None,
 ) -> Cue:
-    """将笔记详情字典规范化为 Cue（同时支持图文与视频）。"""
+    """将笔记详情字典规范化为 Cue（同时支持图文与视频，递归剔除全部临时访问凭证）。"""
     note_id = str(get(note, "noteId", "note_id", "id") or "").strip().lower()
     desc = str(note.get("desc") or "")
     first_line = desc.strip().split("\n", 1)[0].strip()[:80]
@@ -289,7 +351,7 @@ def normalize_cue(
     info_dict = info if isinstance(info, dict) else {}
 
     clean_origin = urlparse(origin).netloc if "://" in origin else origin.strip().strip("/")
-    raw_copy = {k: v for k, v in note.items() if not str(k).startswith("_xsec_")}
+    raw_copy = _sanitize_raw_value(note)
 
     return Cue(
         platform=PLATFORM,
@@ -444,8 +506,10 @@ def _lookup_tag(raw: Any, mapping: dict[str, str]) -> str | None:
 def verify_search_post_data(
     post_data: str,
     profile: KeywordProfile,
+    *,
+    expected_keyword: str | None = None,
 ) -> tuple[bool, dict[str, str]]:
-    """核验 /search/notes 请求体 JSON 是否与 profile 要求的排序、笔记类型、发布时间一致。"""
+    """核验 /search/notes 请求体 JSON 是否与目标关键词及排序、笔记类型、发布时间一致。"""
     if not isinstance(post_data, str) or not post_data.strip():
         return False, {}
     try:
@@ -454,6 +518,16 @@ def verify_search_post_data(
         return False, {}
     if not isinstance(payload, dict):
         return False, {}
+
+    if expected_keyword is not None:
+        raw_kw = payload.get("keyword")
+        actual_kw = (
+            str(raw_kw or "").strip()
+            if not isinstance(raw_kw, (dict, list, bool))
+            else ""
+        )
+        if actual_kw != expected_keyword.strip():
+            return False, {}
 
     filter_sort: str | None = None
     filter_type: str | None = None

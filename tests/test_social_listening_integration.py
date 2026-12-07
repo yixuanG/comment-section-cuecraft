@@ -12,6 +12,7 @@ import pytest
 from comment_section_cuecraft.config import Config, ConfigError, SocialListeningIntegration
 from comment_section_cuecraft.errors import CuecraftError
 from comment_section_cuecraft.integrations.social_listening import (
+    FallbackSocialListeningProvider,
     MCPSocialListeningProvider,
     SQLiteSocialListeningProvider,
     build_knowledge_provider,
@@ -234,7 +235,20 @@ def test_build_knowledge_provider_routing(tmp_path: Path) -> None:
             db_path=str(tmp_path / "sl.db"),
         ),
     )
-    assert isinstance(build_knowledge_provider(cfg_both), MCPSocialListeningProvider)
+    both_provider = build_knowledge_provider(cfg_both)
+    assert isinstance(both_provider, FallbackSocialListeningProvider)
+    assert isinstance(both_provider.primary, MCPSocialListeningProvider)
+    assert isinstance(both_provider.fallback, SQLiteSocialListeningProvider)
+
+    cfg_mcp_only = Config(
+        **base_kwargs,
+        social_listening=SocialListeningIntegration(
+            enabled=True,
+            mcp_command=(sys.executable, "-V"),
+            db_path="",
+        ),
+    )
+    assert isinstance(build_knowledge_provider(cfg_mcp_only), MCPSocialListeningProvider)
 
     cfg_sqlite = Config(
         **base_kwargs,
@@ -322,12 +336,52 @@ def test_sqlite_social_listening_provider_v4_search_and_version_lock(
     only_xhs = provider.search_evidence("申论a卷", platform="xiaohongshu", limit=5)
     assert [r.item_id for r in only_xhs] == ["xhs_lead"]
 
-    # topic_brief 兜底统计
+    # topic_brief 兜底统计（与真实 MCP topic_brief 完整字段契约对齐）
     brief = provider.topic_brief("申论A卷")
     assert brief is not None
     assert brief["evidence_videos"] == 1
+    assert brief["filtered_out_videos"] == 0
     assert brief["lead_only_videos"] == 1
+    assert brief["by_platform"] == {"B站": 1}
+    assert brief["by_month"] == {"2025-12": 1}
+    assert brief["unknown_creator_videos"] == 0
+    assert brief["creators"] == [
+        {
+            "platform_name": "B站",
+            "creator": "申论拆题姐",
+            "videos": 1,
+            "best_likes": 320,
+            "best_title": "2026省考冲刺复盘",
+            "best_url": "https://www.bilibili.com/video/BV1evid",
+        }
+    ]
+    assert len(brief["top_videos"]) == 1
+    tv0 = brief["top_videos"][0]
+    for required_v_key in (
+        "platform_name",
+        "platform",
+        "video_id",
+        "title",
+        "url",
+        "creator",
+        "published",
+        "duration_seconds",
+        "likes",
+        "comments_count",
+        "favorites",
+        "shares",
+        "matched_in",
+        "areas",
+        "compilation",
+        "opening",
+    ):
+        assert required_v_key in tv0
+    assert tv0["platform_name"] == "B站"
+    assert tv0["matched_in"] == ["逐字稿"]
     assert len(brief["audience_questions"]) == 1
+    assert brief["questions_total"] == 1
+    assert "申论（总体）" in brief["questions_by_area"] or "备考规划" in brief["questions_by_area"]
+    assert "视频里说的考试资讯" in brief["note"]
 
     # 确认实例未持有任何常驻连接属性
     assert not any(isinstance(v, sqlite3.Connection) for v in vars(provider).values())
@@ -339,3 +393,133 @@ def test_sqlite_social_listening_provider_v4_search_and_version_lock(
         bad_provider = SQLiteSocialListeningProvider(bad_db)
         with pytest.raises(CuecraftError, match="user_version == 4"):
             bad_provider.search_evidence("申论")
+
+
+def test_topic_brief_full_contract_question_dedup_and_mcp_to_sqlite_fallback(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    v4_db = tmp_path / "sl_full_v4.db"
+    _create_synthetic_sl_db(v4_db, user_version=4)
+
+    # 补充 transcripts 表、无博主证据视频、超长视频及跨视频同平台重复提问（不同标点与大小写）
+    conn = sqlite3.connect(v4_db)
+    try:
+        conn.execute(
+            """CREATE TABLE transcripts (
+                   platform TEXT NOT NULL,
+                   video_id TEXT NOT NULL,
+                   text     TEXT NOT NULL,
+                   PRIMARY KEY (platform, video_id)
+               )"""
+        )
+        conn.execute(
+            "INSERT INTO transcripts VALUES "
+            "('bilibili', 'BV1evid', '大家好，今天用三分钟拆解申论A卷小题的找点顺序。')"
+        )
+        # 第二条同平台未知博主低赞证据视频，挂更高赞同义提问（扫描全量证据视频且去重留高赞）
+        conn.execute(
+            """INSERT INTO videos (
+                   platform, video_id, url, title, creator_id, published_at,
+                   duration_seconds, likes, comments_count, favorites, shares
+               ) VALUES (
+                   'bilibili', 'BV2unk', 'https://www.bilibili.com/video/BV2unk',
+                   '申论A卷考前速记', '', NULL, 720.0, 5, 12, 8, 2
+               )"""
+        )
+        conn.execute(
+            "INSERT INTO search_text VALUES ('bilibili', 'BV2unk', 'title', '', ?)",
+            (normalize_query("申论A卷考前速记"),),
+        )
+        conn.execute(
+            """INSERT INTO comments VALUES (
+                   'bilibili', 'BV2unk', 'cm_dup_high',
+                   '请问在职备考申论a卷每天练几道题合适', 88, 1764560000, '高赞追问者', ''
+               )"""
+        )
+        # 第三条不同平台（抖音）的同一提问：不跨平台合并，应独立保留
+        conn.execute(
+            """INSERT INTO videos (
+                   platform, video_id, url, title, creator_id, published_at, duration_seconds, likes
+               ) VALUES (
+                   'douyin', 'dy_01', 'https://www.douyin.com/video/dy_01',
+                   '申论A卷三步法', '', 1767225600, 180.0, 50
+               )"""
+        )
+        conn.execute(
+            "INSERT INTO search_text VALUES ('douyin', 'dy_01', 'title', '', ?)",
+            (normalize_query("申论A卷三步法"),),
+        )
+        conn.execute(
+            """INSERT INTO comments VALUES (
+                   'douyin', 'dy_01', 'cm_dy_1',
+                   '请问在职备考申论A卷每天练几道题合适？', 15, 1767226000, '抖音考生', ''
+               )"""
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    sqlite_provider = SQLiteSocialListeningProvider(v4_db)
+    brief = sqlite_provider.topic_brief("申论A卷", top_videos=1, max_minutes=5)
+    assert brief is not None
+    # BV2unk (12 分钟 > max_minutes=5) 被过滤，剩余 BV1evid (duration None 保留) + dy_01
+    assert brief["evidence_videos"] == 2
+    assert brief["filtered_out_videos"] == 1
+    assert brief["unknown_creator_videos"] == 1
+    assert brief["by_platform"] == {"B站": 1, "抖音": 1}
+    assert brief["by_month"] == {"2025-12": 1, "2026-01": 1}
+    assert len(brief["top_videos"]) == 1
+    assert brief["top_videos"][0]["opening"] == "大家好，今天用三分钟拆解申论A卷小题的找点顺序。"
+
+    # 不加 max_minutes：同平台 B 站两条同义提问去重保留 88 赞，抖音同问题独立保留 -> 共 2 条
+    full_brief = sqlite_provider.topic_brief("申论A卷", top_videos=1)
+    assert full_brief is not None
+    assert full_brief["evidence_videos"] == 3
+    assert full_brief["unknown_creator_videos"] == 2
+    assert full_brief["by_month"]["日期不详"] == 1
+    assert full_brief["questions_total"] == 2
+    bili_q = [q for q in full_brief["audience_questions"] if q["platform"] == "bilibili"]
+    douyin_q = [q for q in full_brief["audience_questions"] if q["platform"] == "douyin"]
+    assert len(bili_q) == 1 and bili_q[0]["likes"] == 88 and bili_q[0]["video_id"] == "BV2unk"
+    assert len(douyin_q) == 1 and douyin_q[0]["likes"] == 15
+
+    # 双通道主备降级：MCP 正常时走 MCP；抛 CuecraftError 时写 stderr 告警并自动降级 SQLite
+    fake_server = _write_fake_mcp_server(tmp_path / "fake_mcp_fallback.py")
+    cfg_ok = Config(
+        data_dir=tmp_path / "d1",
+        skills_dir=tmp_path / "s1",
+        social_listening=SocialListeningIntegration(
+            enabled=True,
+            mcp_command=(sys.executable, str(fake_server), "structured"),
+            db_path=str(v4_db),
+        ),
+    )
+    fb_ok = build_knowledge_provider(cfg_ok)
+    assert isinstance(fb_ok, FallbackSocialListeningProvider)
+    mcp_hits = fb_ok.search_evidence("申论A卷")
+    assert len(mcp_hits) == 1 and mcp_hits[0].source == "social-listening-mcp"
+    assert capsys.readouterr().err == ""
+
+    cfg_broken_mcp = Config(
+        data_dir=tmp_path / "d2",
+        skills_dir=tmp_path / "s2",
+        social_listening=SocialListeningIntegration(
+            enabled=True,
+            mcp_command=(sys.executable, str(fake_server), "tool_error"),
+            db_path=str(v4_db),
+        ),
+    )
+    fb_degrade = build_knowledge_provider(cfg_broken_mcp)
+    degraded_hits = fb_degrade.search_evidence("申论A卷", limit=5)
+    err_s = capsys.readouterr().err
+    assert "降级" in err_s and "MCP" in err_s
+    assert any(
+        h.source == "social-listening-sqlite" and h.item_id == "BV1evid"
+        for h in degraded_hits
+    )
+
+    degraded_brief = fb_degrade.topic_brief("申论A卷")
+    err_b = capsys.readouterr().err
+    assert "topic_brief" in err_b and "降级" in err_b
+    assert degraded_brief is not None and degraded_brief["evidence_videos"] == 3

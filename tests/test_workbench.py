@@ -6,7 +6,11 @@ import concurrent.futures
 import contextlib
 import http.client
 import json
+import os
 import re
+import shutil
+import sqlite3
+import subprocess
 import threading
 import urllib.error
 import urllib.request
@@ -14,8 +18,10 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from comment_section_cuecraft import config, db, workbench
-from comment_section_cuecraft.models import CueImage, KeywordProfile, NoteAccess
+from comment_section_cuecraft.models import CueImage, KeywordProfile, NoteAccess, Observation
 
 # 最小合法 1x1 GIF 字节（动态写入 tmp_path，仓库内不存放任何图片文件）
 TINY_GIF_BYTES = (
@@ -122,8 +128,11 @@ def _api_post(
     payload: dict[str, Any],
     *,
     extra_headers: dict[str, str] | None = None,
+    include_origin: bool = True,
 ) -> tuple[int, dict[str, str], dict[str, Any]]:
     hdrs: dict[str, str] = {"Content-Type": "application/json"}
+    if include_origin:
+        hdrs["Origin"] = base_url
     if token is not None:
         hdrs["X-Cuecraft-Token"] = token
     if extra_headers:
@@ -206,13 +215,24 @@ def test_token_origin_and_body_size_guards(tmp_path: Path) -> None:
         st_wrong, _, _ = _api_post(base_url, "wrong-token-value", "/api/meta", {})
         assert st_wrong == 403
 
-        # 跨站 Origin -> 403
+        # 缺 Origin -> 403
+        st_no_origin, _, _ = _api_post(
+            base_url,
+            srv.token,
+            "/api/meta",
+            {},
+            include_origin=False,
+        )
+        assert st_no_origin == 403
+
+        # 跨站或不同主机名 Origin（含 127.0.0.1 vs localhost 跨源） -> 403
         for bad_origin in (
             "https://evil.example",
             "http://evil.example",
             "null",
             "http://127.0.0.1:1",
             f"https://127.0.0.1:{port}",
+            f"http://localhost:{port}",
         ):
             st_origin, _, _ = _api_post(
                 base_url,
@@ -243,6 +263,7 @@ def test_token_origin_and_body_size_guards(tmp_path: Path) -> None:
             f"{base_url}/api/meta",
             method="POST",
             headers={
+                "Origin": base_url,
                 "Content-Type": "application/json",
                 "X-Cuecraft-Token": srv.token,
             },
@@ -861,3 +882,781 @@ def test_full_end_to_end_business_loop(tmp_path: Path) -> None:
             reply_samples = [s for s in samples if s.action == "reply"]
             assert len(reply_samples) == 1
             assert reply_samples[0].human_reply == final_posted
+
+
+def test_observe_hides_historical_draft_metadata_and_handles_409_400_503_and_image_toctou(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _make_test_config(tmp_path)
+    # 设定较小的 max_bytes 以便验证图片服务端点对超大文件与非普通文件的 fstat 拦截
+    small_img_cfg = config.Config(
+        data_dir=cfg.data_dir,
+        skills_dir=cfg.skills_dir,
+        images=config.Images(max_per_note=3, max_bytes=1024),
+        profiles=cfg.profiles,
+    )
+
+    with _running_workbench(small_img_cfg) as (srv, base_url, _port):
+        # 1. /api/import 统一委托给 manual.import_manual_cue：
+        #    无关域名绝不误判为小红书，纯小红书链接空壳 content_fetched_at 为 NULL
+        fake_xhs_id = "6900000000000000000000c1"
+        st_fake, _, imp_fake = _api_post(
+            base_url,
+            srv.token,
+            "/api/import",
+            {
+                "profile_key": "kaobian",
+                "url": f"https://example.com/explore/{fake_xhs_id}",
+                "title": "外站伪装小红书路径",
+            },
+        )
+        assert st_fake == 200
+        assert imp_fake["platform"] == "manual"
+        assert imp_fake["note_id"].startswith("m_")
+
+        shell_id = "6900000000000000000000c2"
+        st_shell, _, imp_shell = _api_post(
+            base_url,
+            srv.token,
+            "/api/import",
+            {
+                "profile_key": "kaobian",
+                "url": f"https://www.xiaohongshu.com/explore/{shell_id}?xsec_token=TK_SHELL",
+            },
+        )
+        assert st_shell == 200
+        assert imp_shell == {"platform": "xiaohongshu", "note_id": shell_id, "is_new": True}
+
+        with contextlib.closing(db.connect(small_img_cfg.db_path)) as conn:
+            row = conn.execute(
+                "SELECT content_fetched_at FROM cues WHERE platform='xiaohongshu' AND note_id=?",
+                (shell_id,),
+            ).fetchone()
+            assert row is not None and row["content_fetched_at"] is None
+
+            # 构造一条历史 assist 观察记录（含 draft_id 与 draft_visible=1），再以 observe 模式读取
+            ver_id = db.create_skill_version(
+                conn,
+                profile_key="kaobian",
+                slug="kaobian",
+                kind="cold_start",
+                status="applied",
+            )
+            hist_draft_id = db.save_draft(
+                conn,
+                profile_key="kaobian",
+                platform="xiaohongshu",
+                note_id=shell_id,
+                skill_version_id=ver_id,
+                model="hist-m",
+                prompt_hash="ph",
+                draft_text="历史阶段2草稿绝不可泄露",
+            )
+            hist_obs_id = db.record_observation(
+                conn,
+                Observation(
+                    profile_key="kaobian",
+                    platform="xiaohongshu",
+                    note_id=shell_id,
+                    action="reply",
+                    phase="assist",
+                    client_action_id="hist-assist-obs-1",
+                    draft_id=hist_draft_id,
+                    draft_visible=True,
+                    human_reply="第一次人工定稿",
+                    account_label="main",
+                ),
+            )
+
+        # 2. observe 分组 /api/cue：显式包含 profile_key，且历史 observations 草稿字段脱敏
+        st_cue, _, cue_detail = _api_post(
+            base_url,
+            srv.token,
+            "/api/cue",
+            {"profile_key": "kaobian", "platform": "xiaohongshu", "note_id": shell_id},
+        )
+        assert st_cue == 200
+        assert cue_detail["profile_key"] == "kaobian"
+        assert cue_detail["mode"] == "observe"
+        assert cue_detail["draft"] is None
+        assert len(cue_detail["observations"]) == 1
+        assert cue_detail["observations"][0]["obs_id"] == hist_obs_id
+        assert cue_detail["observations"][0]["draft_id"] is None
+        assert cue_detail["observations"][0]["draft_visible"] == 0
+
+        # 3. 并发冲突 409：过期/缺失 supersedes_obs_id、同主号跨组重复交接、client_action_id 冲突
+        st_409_stale, _, err_stale = _api_post(
+            base_url,
+            srv.token,
+            "/api/observe",
+            {
+                "profile_key": "kaobian",
+                "platform": "xiaohongshu",
+                "note_id": shell_id,
+                "action": "reply",
+                "client_action_id": "stale-attempt-1",
+                "human_reply": "未带 supersedes_obs_id 的并发覆盖",
+            },
+        )
+        assert st_409_stale == 409
+        assert "观察记录" in err_stale["error"] or "刷新" in err_stale["error"]
+
+        # 晚导入同主号另一分组 liuxue-zexiao：自动标为 handled_elsewhere，且再次回复返回 409
+        st_imp_sib, _, _ = _api_post(
+            base_url,
+            srv.token,
+            "/api/import",
+            {
+                "profile_key": "liuxue-zexiao",
+                "url": f"https://www.xiaohongshu.com/explore/{shell_id}",
+                "title": "晚入队同主号帖",
+            },
+        )
+        assert st_imp_sib == 200
+        _, _, sib_detail = _api_post(
+            base_url,
+            srv.token,
+            "/api/cue",
+            {"profile_key": "liuxue-zexiao", "platform": "xiaohongshu", "note_id": shell_id},
+        )
+        assert sib_detail["profile_key"] == "liuxue-zexiao"
+        assert sib_detail["cue"]["status"] == "handled_elsewhere"
+
+        st_409_sib, _, err_sib = _api_post(
+            base_url,
+            srv.token,
+            "/api/observe",
+            {
+                "profile_key": "liuxue-zexiao",
+                "platform": "xiaohongshu",
+                "note_id": shell_id,
+                "action": "reply",
+                "client_action_id": "sib-dup-reply",
+                "human_reply": "试图在同主号另一分组重复回复",
+            },
+        )
+        assert st_409_sib == 409
+        assert "其他分组" in err_sib["error"] or "重复" in err_sib["error"]
+
+        # 4. 超大整型 OverflowError -> 400 Bad Request
+        st_overflow, _, err_overflow = _api_post(
+            base_url,
+            srv.token,
+            "/api/delivery/posted",
+            {"delivery_id": 10**30, "posted_text": "超大整数测试"},
+        )
+        assert st_overflow == 400
+        assert "范围" in err_overflow["error"]
+
+        # 5. 图片端点 O_NOFOLLOW + fstat：拒绝超 max_bytes 文件与非普通文件（FIFO 管道不阻塞）
+        note_img_dir = small_img_cfg.images_dir / "xiaohongshu" / shell_id
+        note_img_dir.mkdir(parents=True, exist_ok=True)
+        (note_img_dir / "0.gif").write_bytes(TINY_GIF_BYTES)
+        (note_img_dir / "1.gif").write_bytes(TINY_GIF_BYTES + b"x" * 2048)  # > 1024 max_bytes
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(note_img_dir / "2.gif")
+
+        st_img_ok, _, body_ok = _http_call(
+            f"{base_url}/img/xiaohongshu/{shell_id}/0?t={srv.token}"
+        )
+        assert st_img_ok == 200 and body_ok == TINY_GIF_BYTES
+
+        st_img_big, _, _ = _http_call(
+            f"{base_url}/img/xiaohongshu/{shell_id}/1?t={srv.token}"
+        )
+        assert st_img_big == 404
+
+        if hasattr(os, "mkfifo"):
+            st_img_fifo, _, _ = _http_call(
+                f"{base_url}/img/xiaohongshu/{shell_id}/2?t={srv.token}"
+            )
+            assert st_img_fifo == 404
+
+        # 6. sqlite3.OperationalError 锁争用 -> 503 Service Unavailable
+        def _locked_connect(_path: Path) -> sqlite3.Connection:
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(db, "connect", _locked_connect)
+        st_503, _, err_503 = _api_post(base_url, srv.token, "/api/meta", {})
+        assert st_503 == 503
+        assert "繁忙" in err_503["error"] or "locked" in err_503["error"]
+
+
+def _find_js_runtime() -> tuple[str, str]:
+    """查找本机可用的真实 JS 引擎（优先 node，其次 macOS 内置 JavaScriptCore jsc）。"""
+    node_bin = shutil.which("node")
+    if node_bin:
+        return node_bin, "node"
+
+    candidates: list[Path] = []
+    nvm_dir = Path.home() / ".nvm" / "versions" / "node"
+    if nvm_dir.is_dir():
+        candidates.extend(sorted(nvm_dir.glob("*/bin/node"), reverse=True))
+    candidates.extend(
+        [
+            Path("/opt/homebrew/bin/node"),
+            Path("/usr/local/bin/node"),
+        ]
+    )
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand), "node"
+
+    jsc_paths = [
+        shutil.which("jsc"),
+        "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc",
+    ]
+    for jp in jsc_paths:
+        if jp and Path(jp).is_file() and os.access(jp, os.X_OK):
+            return str(jp), "jsc"
+
+    pytest.skip("本机未找到 node 或 JavaScriptCore (jsc) 运行时")
+
+
+def test_app_js_out_of_order_assist_to_observe_never_leaks_draft_or_cross_submits(
+    tmp_path: Path,
+) -> None:
+    """实际执行 ui/app.js，模拟 assist 先发、切 observe、observe 先回、旧 assist 后回。"""
+    js_bin, runtime_kind = _find_js_runtime()
+    app_js_path = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "comment_section_cuecraft"
+        / "ui"
+        / "app.js"
+    )
+    app_js_source = app_js_path.read_text(encoding="utf-8")
+
+    harness_js = r"""
+"use strict";
+
+const emit = (typeof console !== "undefined" && console.log)
+  ? (...args) => console.log(...args)
+  : (...args) => print(...args);
+
+class FakeEvent {
+  constructor(type) {
+    this.type = type;
+    this.defaultPrevented = false;
+    this.target = null;
+  }
+  preventDefault() {
+    this.defaultPrevented = true;
+  }
+}
+
+class FakeTextNode {
+  constructor(text) {
+    this.nodeType = 3;
+    this.textContent = String(text);
+    this.parentNode = null;
+  }
+}
+
+class FakeElement {
+  constructor(tagName, ownerDoc) {
+    this.nodeType = 1;
+    this.tagName = String(tagName).toUpperCase();
+    this.ownerDocument = ownerDoc;
+    this.className = "";
+    this._id = "";
+    this._text = "";
+    this.type = "";
+    this.placeholder = "";
+    this.value = "";
+    this.title = "";
+    this.rows = 0;
+    this.disabled = false;
+    this.hidden = false;
+    this.selected = false;
+    this.style = {};
+    this.attrs = Object.create(null);
+    this.listeners = Object.create(null);
+    this.children = [];
+    this.parentNode = null;
+  }
+  get id() {
+    return this._id;
+  }
+  set id(v) {
+    this._id = String(v || "");
+  }
+  get textContent() {
+    if (this.children.length === 0) return this._text;
+    return this._text + this.children.map((c) => c.textContent || "").join("");
+  }
+  set textContent(v) {
+    this.children = [];
+    this._text = v == null ? "" : String(v);
+  }
+  setAttribute(k, v) {
+    const sk = String(k);
+    const sv = String(v);
+    this.attrs[sk] = sv;
+    if (sk === "id") this._id = sv;
+  }
+  getAttribute(k) {
+    return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+  }
+  removeAttribute(k) {
+    delete this.attrs[k];
+  }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatchEvent(ev) {
+    ev.target = ev.target || this;
+    const list = this.listeners[ev.type] || [];
+    const results = [];
+    for (const fn of list) {
+      results.push(fn.call(this, ev));
+    }
+    return results;
+  }
+  click() {
+    return this.dispatchEvent(new FakeEvent("click"));
+  }
+  focus() {}
+  select() {}
+  appendChild(child) {
+    if (child == null) return child;
+    if (child.parentNode && child.parentNode !== this) {
+      const idx = child.parentNode.children.indexOf(child);
+      if (idx >= 0) child.parentNode.children.splice(idx, 1);
+    }
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+  replaceChildren(...nodes) {
+    for (const old of this.children) old.parentNode = null;
+    this.children = [];
+    this._text = "";
+    for (const n of nodes) {
+      if (n == null) continue;
+      if (typeof n === "string") {
+        this.appendChild(new FakeTextNode(n));
+      } else {
+        this.appendChild(n);
+      }
+    }
+  }
+  remove() {
+    if (!this.parentNode) return;
+    const idx = this.parentNode.children.indexOf(this);
+    if (idx >= 0) this.parentNode.children.splice(idx, 1);
+    this.parentNode = null;
+  }
+  findAll(predicate, out = []) {
+    if (predicate(this)) out.push(this);
+    for (const c of this.children) {
+      if (c && c.nodeType === 1) c.findAll(predicate, out);
+    }
+    return out;
+  }
+}
+
+class FakeDocument {
+  constructor() {
+    this.readyState = "complete";
+    this.listeners = Object.create(null);
+    this.root = new FakeElement("html", this);
+    this.head = new FakeElement("head", this);
+    this.body = new FakeElement("body", this);
+    this.root.appendChild(this.head);
+    this.root.appendChild(this.body);
+
+    const meta = new FakeElement("meta", this);
+    meta.setAttribute("name", "cuecraft-token");
+    meta.content = "test-csrf-token-123";
+    this.head.appendChild(meta);
+
+    const ids = [
+      "profile-tabs",
+      "summary-strip",
+      "cooldown-banner",
+      "status-filters",
+      "search-form",
+      "search-input",
+      "queue-list",
+      "detail-pane",
+      "detail-container",
+      "btn-open-import",
+      "btn-close-import",
+      "btn-cancel-import",
+      "btn-submit-import",
+      "import-modal",
+      "import-form",
+      "import-profile",
+      "import-title",
+      "import-url",
+      "import-author",
+      "import-image-texts",
+      "import-body",
+      "lightbox-modal",
+      "lightbox-img",
+      "btn-close-lightbox",
+      "toast-stack",
+    ];
+    for (const id of ids) {
+      const el = new FakeElement("div", this);
+      el.id = id;
+      this.body.appendChild(el);
+    }
+  }
+  createElement(tag) {
+    return new FakeElement(tag, this);
+  }
+  createTextNode(text) {
+    return new FakeTextNode(text);
+  }
+  getElementById(id) {
+    const found = this.root.findAll((n) => n.id === id);
+    return found.length > 0 ? found[0] : null;
+  }
+  querySelector(sel) {
+    if (sel === 'meta[name="cuecraft-token"]') {
+      const metas = this.head.findAll(
+        (n) => n.tagName === "META" && n.getAttribute("name") === "cuecraft-token"
+      );
+      return metas[0] || null;
+    }
+    return null;
+  }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  execCommand() {
+    return true;
+  }
+}
+
+const doc = new FakeDocument();
+globalThis.window = globalThis;
+globalThis.document = doc;
+globalThis.Event = FakeEvent;
+globalThis.setTimeout = () => 0;
+globalThis.open = () => null;
+Object.defineProperty(globalThis, "navigator", {
+  value: { clipboard: { writeText: async () => {} } },
+  configurable: true,
+});
+if (!globalThis.crypto) {
+  let seq = 1;
+  globalThis.crypto = {
+    randomUUID: () => "uuid-mock-" + (seq++),
+  };
+}
+
+const assistNoteId = "6900000000000000000000a1";
+const observeNoteId = "6900000000000000000000b2";
+
+const deferredAssistCueCalls = [];
+const observedPosts = [];
+let nextObserveShould409 = false;
+let cueFetchLog = [];
+let queueFetchLog = [];
+
+function jsonResp(status, obj) {
+  return {
+    ok: status >= 200 && status < 300,
+    status: status,
+    json: async () => obj,
+  };
+}
+
+globalThis.fetch = function (path, opts) {
+  const payload = JSON.parse((opts && opts.body) || "{}");
+  if (path === "/api/meta") {
+    return Promise.resolve(
+      jsonResp(200, {
+        profiles: [
+          {
+            slug: "bailing-ai",
+            name: "白领AI",
+            mode: "assist",
+            platform: "xiaohongshu",
+            account_label: "main",
+            skip_reasons: ["机构软广"],
+            keywords: [],
+            has_applied_skill: true,
+          },
+          {
+            slug: "kaobian",
+            name: "考编答疑",
+            mode: "observe",
+            platform: "xiaohongshu",
+            account_label: "main",
+            skip_reasons: ["机构软广"],
+            keywords: [],
+            has_applied_skill: false,
+          },
+        ],
+        summary: { cues: 2, pending: 2, replies: 0, skips: 0, skills: 1 },
+        active_cooldown: null,
+      })
+    );
+  }
+
+  if (path === "/api/queue") {
+    queueFetchLog.push(payload.profile_key);
+    if (payload.profile_key === "bailing-ai") {
+      return Promise.resolve(
+        jsonResp(200, {
+          profile_key: "bailing-ai",
+          status: "new",
+          counts: { new: 1, all: 1 },
+          items: [
+            {
+              profile_key: "bailing-ai",
+              platform: "xiaohongshu",
+              note_id: assistNoteId,
+              status: "new",
+              note_type: "image",
+              title: "阶段2待起草求助帖",
+              body: "想学工作流自动化",
+              url: "https://www.xiaohongshu.com/explore/" + assistNoteId,
+            },
+          ],
+        })
+      );
+    }
+    return Promise.resolve(
+      jsonResp(200, {
+        profile_key: "kaobian",
+        status: "new",
+        counts: { new: 1, all: 1 },
+        items: [
+          {
+            profile_key: "kaobian",
+            platform: "xiaohongshu",
+            note_id: observeNoteId,
+            status: "new",
+            note_type: "image",
+            title: "阶段1纯旁观考编帖",
+            body: "申论小题怎么提速",
+            url: "https://www.xiaohongshu.com/explore/" + observeNoteId,
+          },
+        ],
+      })
+    );
+  }
+
+  if (path === "/api/cue") {
+    cueFetchLog.push(payload.profile_key + ":" + payload.note_id);
+    if (payload.profile_key === "bailing-ai") {
+      return new Promise((resolve) => {
+        deferredAssistCueCalls.push(() =>
+          resolve(
+            jsonResp(200, {
+              profile_key: "bailing-ai",
+              mode: "assist",
+              has_applied_skill: true,
+              cue: {
+                profile_key: "bailing-ai",
+                platform: "xiaohongshu",
+                note_id: assistNoteId,
+                status: "drafted",
+                title: "阶段2待起草求助帖",
+                body: "想学工作流自动化",
+                url: "https://www.xiaohongshu.com/explore/" + assistNoteId,
+                tags: [],
+              },
+              images: [],
+              comments: [],
+              observations: [],
+              deliveries: [],
+              draft: {
+                draft_id: 901,
+                skill_version_id: 3,
+                model: "stage2-model",
+                draft_text: "SECRET_ASSIST_DRAFT_MUST_NEVER_APPEAR_IN_OBSERVE",
+              },
+            })
+          )
+        );
+      });
+    }
+    return Promise.resolve(
+      jsonResp(200, {
+        profile_key: "kaobian",
+        mode: "observe",
+        has_applied_skill: false,
+        cue: {
+          profile_key: "kaobian",
+          platform: "xiaohongshu",
+          note_id: observeNoteId,
+          status: "new",
+          title: "阶段1纯旁观考编帖",
+          body: "申论小题怎么提速",
+          url: "https://www.xiaohongshu.com/explore/" + observeNoteId,
+          tags: [],
+        },
+        images: [],
+        comments: [],
+        observations: [],
+        deliveries: [],
+        draft: null,
+      })
+    );
+  }
+
+  if (path === "/api/observe") {
+    observedPosts.push(payload);
+    if (nextObserveShould409) {
+      nextObserveShould409 = false;
+      return Promise.resolve(
+        jsonResp(409, { error: "该条目已有更新的观察记录，请刷新页面后重试" })
+      );
+    }
+    return Promise.resolve(
+      jsonResp(200, { obs_id: 501, delivery_id: 601, status: "handed_off" })
+    );
+  }
+
+  throw new Error("Unexpected fetch path: " + path);
+};
+
+async function flushMicrotasks(rounds = 12) {
+  for (let i = 0; i < rounds; i += 1) {
+    await Promise.resolve();
+  }
+}
+"""
+
+    driver_js = r"""
+(async () => {
+  await flushMicrotasks(20);
+
+  // 1. 此时 bootstrap 已发出 bailing-ai (assist) 的 /api/cue 请求，挂在 deferredAssistCueCalls[0]
+  if (deferredAssistCueCalls.length !== 1) {
+    throw new Error(
+      "Expected 1 in-flight assist /api/cue request, got " + deferredAssistCueCalls.length
+    );
+  }
+
+  // 2. 用户切换到阶段 1 分组 kaobian (observe)
+  const tabsWrap = doc.getElementById("profile-tabs");
+  const kaobianTab = tabsWrap.children.find((btn) => btn.textContent.includes("kaobian"));
+  if (!kaobianTab) {
+    throw new Error("Could not find kaobian profile tab");
+  }
+  kaobianTab.click();
+  await flushMicrotasks(25);
+
+  // 3. observe 详情响应已先返回并渲染；现在让迟到的旧 assist 响应（含 draft_id=901）晚一步返回！
+  deferredAssistCueCalls[0]();
+  await flushMicrotasks(25);
+
+  const detailContainer = doc.getElementById("detail-container");
+  const draftBoxes = detailContainer.findAll((n) =>
+    String(n.className || "").includes("draft-box")
+  );
+  const assistCards = detailContainer.findAll((n) =>
+    String(n.className || "").includes("assist-card")
+  );
+  const fullDetailText = detailContainer.textContent;
+
+  if (draftBoxes.length !== 0 || assistCards.length !== 0) {
+    throw new Error("Stage 2 draft-box leaked into Stage 1 observe view!");
+  }
+  if (fullDetailText.includes("SECRET_ASSIST_DRAFT_MUST_NEVER_APPEAR_IN_OBSERVE")) {
+    throw new Error("Stage 2 draft text leaked into Stage 1 DOM!");
+  }
+  if (!fullDetailText.includes("阶段1纯旁观考编帖")) {
+    throw new Error("Expected observe cue title to remain rendered, got: " + fullDetailText);
+  }
+
+  // 4. 先测试 409 Conflict 自动刷新队列与详情
+  const replyInput = doc.getElementById("human-reply-input");
+  replyInput.value = "先圈高频动宾短语再按主体归并";
+  replyInput.dispatchEvent(new FakeEvent("input"));
+
+  const buttons = detailContainer.findAll((n) => n.tagName === "BUTTON");
+  const submitBtn = buttons.find((b) => b.textContent.includes("先记录再复制回复"));
+  if (!submitBtn) {
+    throw new Error("Could not find observe reply submit button");
+  }
+
+  const queueCallsBefore409 = queueFetchLog.length;
+  const cueCallsBefore409 = cueFetchLog.length;
+  nextObserveShould409 = true;
+  await Promise.all(submitBtn.click());
+  await flushMicrotasks(30);
+
+  const toastText = doc.getElementById("toast-stack").textContent;
+  if (!toastText.includes("409") || !toastText.includes("自动刷新")) {
+    throw new Error("Expected 409 conflict toast, got: " + toastText);
+  }
+  if (queueFetchLog.length <= queueCallsBefore409 || cueFetchLog.length <= cueCallsBefore409) {
+    throw new Error("Expected 409 conflict handler to auto-refresh queue and cue detail");
+  }
+
+  // 5. 刷新后在当前 observe 页面正常提交，断言提交上下文绝不串到 bailing-ai，也绝不带 draft_id
+  const replyInputAfter = doc.getElementById("human-reply-input");
+  replyInputAfter.value = "刷新后纯人工回复正文";
+  replyInputAfter.dispatchEvent(new FakeEvent("input"));
+  const submitBtnAfter = detailContainer
+    .findAll((n) => n.tagName === "BUTTON")
+    .find((b) => b.textContent.includes("先记录再复制回复"));
+
+  observedPosts.length = 0;
+  await Promise.all(submitBtnAfter.click());
+  await flushMicrotasks(30);
+
+  if (observedPosts.length !== 1) {
+    throw new Error("Expected 1 /api/observe submission, got " + observedPosts.length);
+  }
+  const sent = observedPosts[0];
+  if (sent.profile_key !== "kaobian" || sent.note_id !== observeNoteId) {
+    throw new Error("Cross-profile submission mismatch: " + JSON.stringify(sent));
+  }
+  if ("draft_id" in sent || "draft_visible" in sent) {
+    throw new Error("Observe submission leaked draft fields: " + JSON.stringify(sent));
+  }
+
+  // 6. 旧 DOM 按钮闭包防串组：拿着旧分组按钮引用在切换分组后点击，必须被 boundProfileSlug 拦截
+  const staleBtn = submitBtnAfter;
+  const bailingTab = doc
+    .getElementById("profile-tabs")
+    .children.find((btn) => btn.textContent.includes("bailing-ai"));
+  bailingTab.click();
+  await flushMicrotasks(10);
+
+  observedPosts.length = 0;
+  await Promise.all(staleBtn.click());
+  await flushMicrotasks(10);
+  if (observedPosts.length !== 0) {
+    throw new Error("Stale observe button must not submit after profile switch!");
+  }
+
+  emit("PASS_RACE_ISOLATION:" + JSON.stringify({ sentProfile: sent.profile_key }));
+})().catch((err) => {
+  emit("FAIL_RACE_ISOLATION:" + (err && err.stack ? err.stack : String(err)));
+  if (typeof process !== "undefined" && process.exit) {
+    process.exit(1);
+  }
+  throw err;
+});
+"""
+
+    script_file = tmp_path / "verify_app_race.js"
+    script_file.write_text(
+        harness_js + "\n" + app_js_source + "\n" + driver_js,
+        encoding="utf-8",
+    )
+
+    proc = subprocess.run(
+        [js_bin, str(script_file)],
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+        check=False,
+    )
+    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    assert proc.returncode == 0, f"{runtime_kind} 执行 app.js 失败:\n{combined}"
+    assert "PASS_RACE_ISOLATION:" in combined, f"未收到断言通过标记:\n{combined}"
+    assert "FAIL_RACE_ISOLATION:" not in combined

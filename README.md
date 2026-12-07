@@ -46,9 +46,9 @@ uv run cuecraft import-cue --profile kaobian --title "求助帖标题" --body "�
 # 3. 启动本机工作台（仅绑 127.0.0.1）：查看原帖与热评，手工写回复复制后由主号原生端发出
 uv run cuecraft ui
 
-# 4. 攒够一批旁观回复与跳过样本后，生成 SKILL.md 提案，审阅无误后加 --apply 落盘生效
+# 4. 攒够一批旁观回复与跳过样本后，生成 SKILL.md 提案，人工审阅无误后按版本号原子落盘生效
 uv run cuecraft distill --profile kaobian
-uv run cuecraft distill --profile kaobian --apply
+uv run cuecraft apply-skill --profile kaobian --version 1
 
 # 5. 进入阶段 2：在 config.toml 将该分组改为 mode = "assist"，按现役 Skill 生成草稿供人工校正
 uv run cuecraft draft --profile kaobian
@@ -66,8 +66,9 @@ uv run cuecraft draft --profile kaobian
 | `cuecraft import-cue --profile <slug\|名称>` | 手工导入单条链接或文本入队（支持 `--title`、`--body`、`--url`、多条 `--image-text` 与 `--comment`） |
 | `cuecraft read-images` | 对尚未缓存或待识别的配图补跑安全下载与 OCR（支持 `--profile`、`--platform`、`--note-id`、`--limit`） |
 | `cuecraft ui` | 启动本机 Web 工作台（可选 `--port`、`--no-browser`；`observe` 模式强制禁止 AI 草稿） |
-| `cuecraft distill --profile <slug\|名称>` | 提炼 `SKILL.md` 提案（自动切换冷启动 / 修改 Diff 模式；仅传 `--apply` 时才备份旧版并原子落盘） |
-| `cuecraft rollback-skill --profile <slug\|名称>` | 校验现役目录 SHA256 指纹未手改后回滚至上一版 Skill（`--force` 忽略手改校验） |
+| `cuecraft distill --profile <slug\|名称>` | 提炼并保存 `SKILL.md` 提案与 Diff（自动切换冷启动 / 修改 Diff 模式，绝不直接覆盖现役目录） |
+| `cuecraft apply-skill --profile <slug\|名称> --version <id>` | 校验提案 SHA256 指纹与基线后，原子应用人工审阅过的提案版本（不重新调用模型） |
+| `cuecraft rollback-skill --profile <slug\|名称>` | 校验现役目录与历史快照 SHA256 指纹后回滚至上一版 Skill（支持连续回滚，`--force` 忽略手改校验） |
 | `cuecraft draft --profile <slug\|名称>` | 阶段 2（仅 `mode = "assist"` 且已有生效 Skill）批量或按 `--note-id` 生成回复草稿 |
 | `cuecraft verify-visibility` | 用采集小号只读抽检已交接/已发出评论在原帖下是否公开可见（写入 `visibility_checks`） |
 | `cuecraft clear-cooldown --platform <平台>` | 人工确认恢复后手动清除指定平台的风控或登录冷却保护记录 |

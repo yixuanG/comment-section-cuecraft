@@ -60,6 +60,8 @@
     selectedKey: null, // { platform, note_id }
     detail: null,
     detailLoading: false,
+    queueRequestSeq: 0,
+    detailRequestSeq: 0,
     actionSignature: "",
     pendingActionId: "",
   };
@@ -187,7 +189,9 @@
       const msg = typeof data.error === "string" && data.error
         ? data.error
         : "请求失败（HTTP " + resp.status + "）";
-      throw new Error(msg);
+      const err = new Error(msg);
+      err.status = resp.status;
+      throw err;
     }
     return data;
   }
@@ -237,6 +241,21 @@
     );
   }
 
+  function invalidateDetailState() {
+    state.detailRequestSeq += 1;
+    state.selectedKey = null;
+    state.detail = null;
+    state.detailLoading = false;
+    resetActionId();
+  }
+
+  function invalidateQueueAndDetailState() {
+    state.queueRequestSeq += 1;
+    state.queueItems = [];
+    state.queueCounts = {};
+    invalidateDetailState();
+  }
+
   /* 顶部栏渲染 */
   function renderTopbar() {
     const tabsEl = document.getElementById("profile-tabs");
@@ -259,9 +278,11 @@
                 if (state.currentProfileSlug === prof.slug) return;
                 state.currentProfileSlug = prof.slug;
                 state.currentStatus = "new";
-                state.selectedKey = null;
-                state.detail = null;
+                invalidateQueueAndDetailState();
                 renderTopbar();
+                renderStatusFilters();
+                renderQueueList();
+                renderDetail();
                 loadQueue({ autoSelectFirst: true });
               },
             },
@@ -338,7 +359,10 @@
               click: () => {
                 if (state.currentStatus === tab.key) return;
                 state.currentStatus = tab.key;
+                state.queueRequestSeq += 1;
+                invalidateDetailState();
                 renderStatusFilters();
+                renderDetail();
                 loadQueue({ autoSelectFirst: true });
               },
             },
@@ -460,7 +484,11 @@
       return;
     }
 
-    if (!state.detail || !state.detail.cue) {
+    if (
+      !state.detail ||
+      !state.detail.cue ||
+      state.detail.profile_key !== state.currentProfileSlug
+    ) {
       container.replaceChildren(
         el("div", {
           className: "panel-card empty-box",
@@ -485,8 +513,13 @@
     /* 3. 原帖正文与已有热评 */
     blocks.push(buildBodyAndCommentsSection(cue, detail.comments || []));
 
-    /* 4. 阶段 2（assist）AI 草稿参考扩展区（仅后端 mode === 'assist' 时才可能渲染） */
-    if (detail.mode === "assist") {
+    /* 4. 阶段 2（assist）AI 草稿参考扩展区（前后端双重核验当前分组与详情分组均为 assist） */
+    if (
+      prof &&
+      prof.slug === detail.profile_key &&
+      prof.mode === "assist" &&
+      detail.mode === "assist"
+    ) {
       const assistCard = buildAssistDraftSection(detail, cue);
       if (assistCard) blocks.push(assistCard);
     }
@@ -496,7 +529,7 @@
 
     /* 6. 已交接帖子的定稿补充与公开可见性抽检区 */
     if (Array.isArray(detail.deliveries) && detail.deliveries.length > 0) {
-      blocks.push(buildDeliveriesSection(detail.deliveries, cue));
+      blocks.push(buildDeliveriesSection(detail.deliveries, cue, detail.profile_key));
     }
 
     container.replaceChildren(...blocks);
@@ -695,6 +728,7 @@
   }
 
   function buildAssistDraftSection(detail, cue) {
+    const boundProfileSlug = detail.profile_key;
     const draft = detail.draft;
     if (draft && typeof draft.draft_text === "string") {
       const fillBtn = el(
@@ -704,6 +738,10 @@
           className: "btn btn-indigo btn-sm",
           on: {
             click: () => {
+              if (!boundProfileSlug || boundProfileSlug !== state.currentProfileSlug) {
+                showToast("分组已切换，请在新分组重新选择帖子", "error");
+                return;
+              }
               const replyBox = document.getElementById("human-reply-input");
               if (replyBox) {
                 replyBox.value = draft.draft_text;
@@ -743,18 +781,31 @@
           className: "btn btn-indigo btn-sm",
           on: {
             click: async () => {
+              if (!boundProfileSlug || boundProfileSlug !== state.currentProfileSlug) {
+                showToast("分组已切换，已取消草稿生成请求", "error");
+                return;
+              }
               genBtn.disabled = true;
               try {
                 await apiPost("/api/draft", {
-                  profile_key: state.currentProfileSlug,
+                  profile_key: boundProfileSlug,
                   platform: cue.platform,
                   note_id: cue.note_id,
                 });
-                showToast("已生成 AI 草稿参考", "success");
-                await selectCue(cue.platform, cue.note_id);
+                if (
+                  boundProfileSlug === state.currentProfileSlug &&
+                  state.selectedKey &&
+                  state.selectedKey.platform === cue.platform &&
+                  state.selectedKey.note_id === cue.note_id
+                ) {
+                  showToast("已生成 AI 草稿参考", "success");
+                  await selectCue(cue.platform, cue.note_id);
+                }
               } catch (err) {
-                showToast(err.message || "生成草稿失败", "error");
-                genBtn.disabled = false;
+                if (boundProfileSlug === state.currentProfileSlug) {
+                  showToast(err.message || "生成草稿失败", "error");
+                  genBtn.disabled = false;
+                }
               }
             },
           },
@@ -774,6 +825,12 @@
   }
 
   function buildObserveOperationSection(detail, cue, prof) {
+    const boundProfileSlug = detail.profile_key;
+    const isAssistContext =
+      Boolean(prof) &&
+      prof.slug === boundProfileSlug &&
+      prof.mode === "assist" &&
+      detail.mode === "assist";
     const observations = Array.isArray(detail.observations) ? detail.observations : [];
     const latestObs = observations.length > 0 ? observations[0] : null;
     const supersedesObsId = latestObs ? latestObs.obs_id : null;
@@ -790,7 +847,7 @@
       id: "human-reply-input",
       className: "textarea-input reply-textarea",
       placeholder:
-        detail.mode === "assist"
+        isAssistContext
           ? "在此修改或撰写最终回复（记录后自动复制到剪贴板，由主号原生粘贴发出）…"
           : "阶段 1 纯手工回复：按你平时的真实语气与专业判断撰写回复，AI 全程静默旁观学习…",
       value: initialReply,
@@ -815,6 +872,10 @@
         className: "btn btn-primary",
         on: {
           click: async () => {
+            if (!boundProfileSlug || boundProfileSlug !== state.currentProfileSlug) {
+              showToast("当前分组已切换，已阻止跨分组提交", "error");
+              return;
+            }
             const replyText = replyTextarea.value.trim();
             if (!replyText) {
               showToast("请先输入回复内容再记录并复制", "error");
@@ -823,7 +884,7 @@
             }
             const humanNote = noteInput.value.trim();
             const sig = [
-              state.currentProfileSlug,
+              boundProfileSlug,
               cue.platform,
               cue.note_id,
               "reply",
@@ -834,7 +895,7 @@
             const clientActionId = getOrCreateActionId(sig);
 
             const payload = {
-              profile_key: state.currentProfileSlug,
+              profile_key: boundProfileSlug,
               platform: cue.platform,
               note_id: cue.note_id,
               action: "reply",
@@ -845,7 +906,7 @@
             if (supersedesObsId != null) {
               payload.supersedes_obs_id = supersedesObsId;
             }
-            if (detail.mode === "assist" && detail.draft && detail.draft.draft_id != null) {
+            if (isAssistContext && detail.draft && detail.draft.draft_id != null) {
               payload.draft_id = detail.draft.draft_id;
               payload.draft_visible = true;
             }
@@ -857,20 +918,35 @@
               const copied = await copyText(replyText);
               if (copied) {
                 showToast("已记录旁观样本并复制回复到剪贴板！请去主号原生粘贴发出。", "success");
-                await refreshAfterAction(cue.platform, cue.note_id, true);
+                if (boundProfileSlug === state.currentProfileSlug) {
+                  await refreshAfterAction(boundProfileSlug, cue.platform, cue.note_id, true);
+                }
               } else {
                 showToast(
                   "样本已安全入库！当前浏览器限制了自动写剪贴板，请直接按 ⌘C / Ctrl+C 复制选中文字。",
                   "error"
                 );
-                await refreshAfterAction(cue.platform, cue.note_id, false);
-                const box = document.getElementById("human-reply-input");
-                if (box) {
-                  box.focus();
-                  box.select();
+                if (boundProfileSlug === state.currentProfileSlug) {
+                  await refreshAfterAction(boundProfileSlug, cue.platform, cue.note_id, false);
+                  const box = document.getElementById("human-reply-input");
+                  if (box) {
+                    box.focus();
+                    box.select();
+                  }
                 }
               }
             } catch (err) {
+              if (err && err.status === 409) {
+                resetActionId();
+                showToast(
+                  "并发状态冲突（409）：" +
+                    (err.message || "该条目状态已更新") +
+                    "，正在自动刷新当前队列与详情…",
+                  "error"
+                );
+                await refreshOnConflict(boundProfileSlug, cue.platform, cue.note_id);
+                return;
+              }
               showToast(err.message || "记录回复失败", "error");
               recordAndCopyBtn.disabled = false;
             }
@@ -935,6 +1011,10 @@
         className: "btn",
         on: {
           click: async () => {
+            if (!boundProfileSlug || boundProfileSlug !== state.currentProfileSlug) {
+              showToast("当前分组已切换，已阻止跨分组提交", "error");
+              return;
+            }
             const finalReason = customReasonInput.value.trim() || selectedReason;
             if (!finalReason) {
               showToast("请选择或填写跳过原因", "error");
@@ -942,7 +1022,7 @@
             }
             const humanNote = noteInput.value.trim();
             const sig = [
-              state.currentProfileSlug,
+              boundProfileSlug,
               cue.platform,
               cue.note_id,
               "skip",
@@ -953,7 +1033,7 @@
             const clientActionId = getOrCreateActionId(sig);
 
             const payload = {
-              profile_key: state.currentProfileSlug,
+              profile_key: boundProfileSlug,
               platform: cue.platform,
               note_id: cue.note_id,
               action: "skip",
@@ -964,7 +1044,7 @@
             if (supersedesObsId != null) {
               payload.supersedes_obs_id = supersedesObsId;
             }
-            if (detail.mode === "assist" && detail.draft && detail.draft.draft_id != null) {
+            if (isAssistContext && detail.draft && detail.draft.draft_id != null) {
               payload.draft_id = detail.draft.draft_id;
               payload.draft_visible = true;
             }
@@ -974,8 +1054,21 @@
               await apiPost("/api/observe", payload);
               resetActionId();
               showToast("已记录跳过样本（" + finalReason + "）", "success");
-              await refreshAfterAction(cue.platform, cue.note_id, true);
+              if (boundProfileSlug === state.currentProfileSlug) {
+                await refreshAfterAction(boundProfileSlug, cue.platform, cue.note_id, true);
+              }
             } catch (err) {
+              if (err && err.status === 409) {
+                resetActionId();
+                showToast(
+                  "并发状态冲突（409）：" +
+                    (err.message || "该条目状态已更新") +
+                    "，正在自动刷新当前队列与详情…",
+                  "error"
+                );
+                await refreshOnConflict(boundProfileSlug, cue.platform, cue.note_id);
+                return;
+              }
               showToast(err.message || "记录跳过失败", "error");
               skipBtn.disabled = false;
             }
@@ -986,7 +1079,7 @@
     );
 
     const headText =
-      detail.mode === "assist"
+      isAssistContext
         ? "人工校正与交接操作"
         : "阶段 1 · 纯人工回复与旁观记录（不展示任何 AI 草稿）";
 
@@ -1029,7 +1122,7 @@
     ]);
   }
 
-  function buildDeliveriesSection(deliveries, cue) {
+  function buildDeliveriesSection(deliveries, cue, boundProfileSlug) {
     const latest = deliveries[0];
     const stMeta = DELIVERY_STATUS_META[latest.status] || {
       label: latest.status,
@@ -1050,6 +1143,10 @@
         className: "btn btn-sm btn-primary",
         on: {
           click: async () => {
+            if (!boundProfileSlug || boundProfileSlug !== state.currentProfileSlug) {
+              showToast("当前分组已切换，已取消定稿保存", "error");
+              return;
+            }
             savePostedBtn.disabled = true;
             try {
               await apiPost("/api/delivery/posted", {
@@ -1057,7 +1154,9 @@
                 posted_text: postedTextarea.value.trim(),
               });
               showToast("已保存实际发出定稿并标记已发出", "success");
-              await selectCue(cue.platform, cue.note_id);
+              if (boundProfileSlug === state.currentProfileSlug) {
+                await selectCue(cue.platform, cue.note_id);
+              }
             } catch (err) {
               showToast(err.message || "保存定稿失败", "error");
               savePostedBtn.disabled = false;
@@ -1082,6 +1181,10 @@
           className: "btn btn-sm",
           on: {
             click: async () => {
+              if (!boundProfileSlug || boundProfileSlug !== state.currentProfileSlug) {
+                showToast("当前分组已切换，已取消抽检提交", "error");
+                return;
+              }
               try {
                 await apiPost("/api/delivery/check", {
                   delivery_id: latest.delivery_id,
@@ -1090,7 +1193,9 @@
                   note: checkNoteInput.value.trim(),
                 });
                 showToast("已记录公开可见性抽检：" + opt.label, "success");
-                await selectCue(cue.platform, cue.note_id);
+                if (boundProfileSlug === state.currentProfileSlug) {
+                  await selectCue(cue.platform, cue.note_id);
+                }
               } catch (err) {
                 showToast(err.message || "记录抽检失败", "error");
               }
@@ -1162,19 +1267,34 @@
     if (!state.currentProfileSlug) {
       state.queueItems = [];
       state.queueCounts = {};
+      invalidateDetailState();
       renderStatusFilters();
       renderQueueList();
       renderDetail();
       return;
     }
+    state.queueRequestSeq += 1;
+    const reqSeq = state.queueRequestSeq;
+    const reqProfileSlug = state.currentProfileSlug;
+    const reqStatus = state.currentStatus;
+    const reqSearch = state.searchQuery;
     try {
       const data = await apiPost("/api/queue", {
-        profile_key: state.currentProfileSlug,
-        status: state.currentStatus,
-        search: state.searchQuery,
+        profile_key: reqProfileSlug,
+        status: reqStatus,
+        search: reqSearch,
         limit: 100,
         offset: 0,
       });
+      if (
+        reqSeq !== state.queueRequestSeq ||
+        reqProfileSlug !== state.currentProfileSlug ||
+        reqStatus !== state.currentStatus ||
+        reqSearch !== state.searchQuery ||
+        (data && data.profile_key && data.profile_key !== reqProfileSlug)
+      ) {
+        return;
+      }
       state.queueItems = Array.isArray(data.items) ? data.items : [];
       state.queueCounts = data.counts || {};
       renderStatusFilters();
@@ -1184,45 +1304,95 @@
         if (state.queueItems.length > 0) {
           await selectCue(state.queueItems[0].platform, state.queueItems[0].note_id);
         } else {
-          state.selectedKey = null;
-          state.detail = null;
+          invalidateDetailState();
           renderDetail();
         }
       }
     } catch (err) {
+      if (
+        reqSeq !== state.queueRequestSeq ||
+        reqProfileSlug !== state.currentProfileSlug
+      ) {
+        return;
+      }
       showToast(err.message || "加载队列失败", "error");
     }
   }
 
   async function selectCue(platform, noteId) {
-    state.selectedKey = { platform, note_id: noteId };
+    const reqProfileSlug = state.currentProfileSlug;
+    if (!reqProfileSlug) return;
+    const reqPlatform = platform;
+    const reqNoteId = noteId;
+    state.detailRequestSeq += 1;
+    const reqSeq = state.detailRequestSeq;
+
+    state.selectedKey = { platform: reqPlatform, note_id: reqNoteId };
+    state.detail = null;
+    state.detailLoading = true;
     resetActionId();
     renderQueueList();
-    state.detailLoading = true;
     renderDetail();
     try {
       const detail = await apiPost("/api/cue", {
-        profile_key: state.currentProfileSlug,
-        platform: platform,
-        note_id: noteId,
+        profile_key: reqProfileSlug,
+        platform: reqPlatform,
+        note_id: reqNoteId,
       });
+      if (
+        reqSeq !== state.detailRequestSeq ||
+        reqProfileSlug !== state.currentProfileSlug ||
+        !state.selectedKey ||
+        state.selectedKey.platform !== reqPlatform ||
+        state.selectedKey.note_id !== reqNoteId ||
+        !detail ||
+        detail.profile_key !== reqProfileSlug
+      ) {
+        return;
+      }
       state.detail = detail;
-    } catch (err) {
-      state.detail = null;
-      showToast(err.message || "加载帖子详情失败", "error");
-    } finally {
       state.detailLoading = false;
+      renderDetail();
+    } catch (err) {
+      if (
+        reqSeq !== state.detailRequestSeq ||
+        reqProfileSlug !== state.currentProfileSlug ||
+        !state.selectedKey ||
+        state.selectedKey.platform !== reqPlatform ||
+        state.selectedKey.note_id !== reqNoteId
+      ) {
+        return;
+      }
+      state.detail = null;
+      state.detailLoading = false;
+      showToast(err.message || "加载帖子详情失败", "error");
       renderDetail();
     }
   }
 
-  async function refreshAfterAction(prevPlatform, prevNoteId, advanceNext) {
+  async function refreshOnConflict(expectedProfileSlug, platform, noteId) {
+    if (!expectedProfileSlug || expectedProfileSlug !== state.currentProfileSlug) {
+      return;
+    }
+    await loadMeta();
+    if (expectedProfileSlug !== state.currentProfileSlug) return;
+    await loadQueue({ autoSelectFirst: false });
+    if (expectedProfileSlug !== state.currentProfileSlug) return;
+    await selectCue(platform, noteId);
+  }
+
+  async function refreshAfterAction(expectedProfileSlug, prevPlatform, prevNoteId, advanceNext) {
+    if (!expectedProfileSlug || expectedProfileSlug !== state.currentProfileSlug) {
+      return;
+    }
     const oldList = state.queueItems.slice();
     const prevIdx = oldList.findIndex(
       (x) => x.platform === prevPlatform && x.note_id === prevNoteId
     );
     await loadMeta();
+    if (expectedProfileSlug !== state.currentProfileSlug) return;
     await loadQueue({ autoSelectFirst: false });
+    if (expectedProfileSlug !== state.currentProfileSlug) return;
 
     if (!advanceNext) {
       await selectCue(prevPlatform, prevNoteId);
@@ -1234,8 +1404,7 @@
     );
     if (!stillInList) {
       if (state.queueItems.length === 0) {
-        state.selectedKey = null;
-        state.detail = null;
+        invalidateDetailState();
         renderQueueList();
         renderDetail();
         return;
@@ -1303,11 +1472,17 @@
       searchForm.addEventListener("submit", (ev) => {
         ev.preventDefault();
         state.searchQuery = searchInput.value.trim();
+        state.queueRequestSeq += 1;
+        invalidateDetailState();
+        renderDetail();
         loadQueue({ autoSelectFirst: true });
       });
       searchInput.addEventListener("search", () => {
         if (state.searchQuery !== searchInput.value.trim()) {
           state.searchQuery = searchInput.value.trim();
+          state.queueRequestSeq += 1;
+          invalidateDetailState();
+          renderDetail();
           loadQueue({ autoSelectFirst: true });
         }
       });
@@ -1364,6 +1539,7 @@
           showToast(res.is_new ? "已导入并加入待处理队列" : "该帖子已在队列中，已为你定位", "success");
           state.currentProfileSlug = profileKey;
           state.currentStatus = "new";
+          invalidateQueueAndDetailState();
           await loadMeta();
           await loadQueue({ autoSelectFirst: false });
           await selectCue(res.platform, res.note_id);

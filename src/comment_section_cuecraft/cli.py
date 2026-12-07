@@ -147,12 +147,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--port", type=int, default=None, help="指定监听端口（0 为自动分配）")
     p_ui.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
 
-    p_distill = sub.add_parser("distill", help="从旁观样本或修改差异提炼 SKILL.md 更新提案")
+    p_distill = sub.add_parser(
+        "distill",
+        help="从旁观样本或修改差异提炼 SKILL.md 更新提案（只保存提案，不直接覆盖现役目录）",
+    )
     p_distill.add_argument("--profile", required=True, help="目标分组（slug 或中文名称）")
     p_distill.add_argument(
-        "--apply",
-        action="store_true",
-        help="生成提案后立即备份旧版并原子落盘到现役 skills_dir",
+        "--apply-version",
+        type=int,
+        default=None,
+        metavar="VERSION_ID",
+        help="兼容转发：直接应用已审阅的指定提案版本号（不重新调用大模型）",
     )
     p_distill.add_argument("--limit", type=int, default=40, help="分层抽样样本上限（默认 40）")
     p_distill.add_argument(
@@ -160,6 +165,18 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=0,
         help="仅读取 obs_id 大于该水位的样本（默认 0）",
+    )
+
+    p_apply_skill = sub.add_parser(
+        "apply-skill",
+        help="校验提案文件指纹并原子应用已审阅的 Skill 提案版本（不调用大模型）",
+    )
+    p_apply_skill.add_argument("--profile", required=True, help="目标分组（slug 或中文名称）")
+    p_apply_skill.add_argument(
+        "--version",
+        type=int,
+        required=True,
+        help="待应用的已保存提案版本号（version_id）",
     )
 
     p_rollback = sub.add_parser("rollback-skill", help="校验现役指纹并回滚到上一版已生效的 Skill")
@@ -579,7 +596,35 @@ def _cmd_ui(cfg: config.Config, args: argparse.Namespace) -> int:
     )
 
 
+def _apply_skill_version(cfg: config.Config, profile_arg: str, version_id: int) -> int:
+    if version_id <= 0:
+        print("参数错误：提案版本号必须为正整数。", file=sys.stderr)
+        return 2
+
+    profile = cfg.resolve_profile(profile_arg)
+    with _open_db(cfg) as conn:
+        try:
+            with runner.install_signal_handlers():
+                applied_dir = distill.apply_saved_proposal(conn, cfg, profile, version_id)
+        except KeyboardInterrupt:
+            print("应用 Skill 提案已中断。", file=sys.stderr)
+            return 130
+        except (LockBusy, CuecraftError, ValueError) as e:
+            print(f"应用 Skill 提案失败：{e}", file=sys.stderr)
+            return 1
+
+    print(f"已应用落盘（applied）：版本 #{version_id} -> {applied_dir}")
+    return 0
+
+
+def _cmd_apply_skill(cfg: config.Config, args: argparse.Namespace) -> int:
+    return _apply_skill_version(cfg, args.profile, int(args.version))
+
+
 def _cmd_distill(cfg: config.Config, args: argparse.Namespace) -> int:
+    if args.apply_version is not None:
+        return _apply_skill_version(cfg, args.profile, int(args.apply_version))
+
     if args.limit <= 0:
         print("参数错误：--limit 必须为正整数。", file=sys.stderr)
         return 2
@@ -625,11 +670,6 @@ def _cmd_distill(cfg: config.Config, args: argparse.Namespace) -> int:
                     base_version_id=base_version_id,
                 )
                 version_id, proposal_path = distill.save_proposal(conn, cfg, profile, proposal)
-                applied_dir: Path | None = None
-                if args.apply:
-                    applied_dir = distill.apply_proposal(
-                        conn, cfg, profile, version_id, proposal
-                    )
         except KeyboardInterrupt:
             print("蒸馏已中断。", file=sys.stderr)
             return 130
@@ -646,15 +686,11 @@ def _cmd_distill(cfg: config.Config, args: argparse.Namespace) -> int:
     print("--- Unified Diff ---")
     print(proposal.diff.rstrip() or "（与现役版本无内容差异）")
     print("--------------------")
-
-    if applied_dir is not None:
-        print(f"已应用落盘（applied）：版本 #{version_id} -> {applied_dir}")
-    else:
-        print(
-            f"当前仅保存为提案（未修改现役目录 {skill_dir}）。\n"
-            f"请审阅上方提案文件；确认无误后可运行以下命令提炼并生效：\n"
-            f"  cuecraft distill --profile {profile.slug} --apply"
-        )
+    print(
+        f"当前仅保存为提案（未修改现役目录 {skill_dir}）。\n"
+        f"请审阅上方提案文件；确认无误后运行以下命令应用该已审阅版本：\n"
+        f"  cuecraft apply-skill --profile {profile.slug} --version {version_id}"
+    )
     return 0
 
 
@@ -688,10 +724,19 @@ def _cmd_draft(cfg: config.Config, args: argparse.Namespace) -> int:
             skill_md = skill_dir / "SKILL.md"
             print(
                 f"分组 {profile.slug} 尚无已生效（applied）的现役 Skill（{skill_md}），"
-                "请先完成蒸馏并传入 --apply 生效后再起草。",
+                "请先完成蒸馏并运行 apply-skill 应用后再起草。",
                 file=sys.stderr,
             )
             return 2
+
+        expected_sha = str(applied["content_sha256"] or "")
+        if not expected_sha or distill.bundle_sha256(skill_dir) != expected_sha:
+            print(
+                f"生成草稿失败：分组 {profile.slug} 的现役 Skill 目录（{skill_dir}）SHA256 指纹"
+                f"与已生效版本 #{applied['version_id']} 不一致，拒绝使用未经核验的文件起草。",
+                file=sys.stderr,
+            )
+            return 1
 
         try:
             knowledge = build_knowledge_provider(cfg)
@@ -821,7 +866,8 @@ def _cmd_verify_visibility(cfg: config.Config, args: argparse.Namespace) -> int:
                 where.append("o.profile_key = ?")
                 params.append(profile.slug)
             rows = conn.execute(
-                f"""SELECT d.delivery_id, d.platform, d.note_id, d.status, d.posted_text,
+                f"""SELECT d.delivery_id, d.platform, d.note_id, d.status,
+                           d.posted_text, d.posted_comment_id,
                            o.profile_key, o.human_reply
                     FROM deliveries d
                     JOIN observations o ON o.obs_id = d.obs_id
@@ -832,7 +878,7 @@ def _cmd_verify_visibility(cfg: config.Config, args: argparse.Namespace) -> int:
             cutoff = int(time.time() - args.since_hours * 3600)
             where = [
                 "d.platform = 'xiaohongshu'",
-                "d.status IN ('handed_off', 'posted')",
+                "d.status IN ('handed_off', 'posted', 'unknown')",
                 "COALESCE(d.posted_at, d.handed_off_at) >= ?",
             ]
             params = [cutoff]
@@ -841,7 +887,8 @@ def _cmd_verify_visibility(cfg: config.Config, args: argparse.Namespace) -> int:
                 params.append(profile.slug)
             params.append(args.limit)
             rows = conn.execute(
-                f"""SELECT d.delivery_id, d.platform, d.note_id, d.status, d.posted_text,
+                f"""SELECT d.delivery_id, d.platform, d.note_id, d.status,
+                           d.posted_text, d.posted_comment_id,
                            o.profile_key, o.human_reply
                     FROM deliveries d
                     JOIN observations o ON o.obs_id = d.obs_id
@@ -873,12 +920,12 @@ def _cmd_verify_visibility(cfg: config.Config, args: argparse.Namespace) -> int:
                         runner.check_stop()
                         delivery_id = int(r["delivery_id"])
                         note_id = str(r["note_id"])
-                        acc = conn.execute(
-                            """SELECT xsec_token, xsec_source
-                               FROM note_access
-                               WHERE platform='xiaohongshu' AND note_id=?""",
-                            (note_id,),
-                        ).fetchone()
+                        acc = db.get_valid_access(
+                            conn,
+                            "xiaohongshu",
+                            note_id,
+                            ttl_hours=cfg.limits.token_ttl_hours,
+                        )
                         ref = CueRef(
                             platform="xiaohongshu",
                             note_id=note_id,
@@ -887,7 +934,9 @@ def _cmd_verify_visibility(cfg: config.Config, args: argparse.Namespace) -> int:
                         )
                         target_text = str(r["posted_text"] or r["human_reply"] or "").strip()
                         result, matched_comment_id, similarity = source.check_comment_visibility(
-                            ref, target_text
+                            ref,
+                            target_text,
+                            expected_comment_id=str(r["posted_comment_id"] or ""),
                         )
                         db.add_visibility_check(
                             conn,
@@ -979,6 +1028,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_ui(cfg, args)
         if args.cmd == "distill":
             return _cmd_distill(cfg, args)
+        if args.cmd == "apply-skill":
+            return _cmd_apply_skill(cfg, args)
         if args.cmd == "rollback-skill":
             return _cmd_rollback_skill(cfg, args)
         if args.cmd == "draft":

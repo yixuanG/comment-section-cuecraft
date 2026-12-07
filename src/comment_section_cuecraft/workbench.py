@@ -16,13 +16,13 @@ import contextlib
 import html
 import inspect
 import json
+import os
 import re
 import secrets
 import sqlite3
+import stat
 import sys
 import threading
-import time
-import uuid
 import webbrowser
 from collections.abc import Callable
 from http import HTTPStatus
@@ -34,7 +34,7 @@ from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlsplit, urlu
 
 from . import db
 from .config import Config, ConfigError
-from .errors import CuecraftError
+from .errors import ConflictError, CuecraftError
 from .models import (
     OBSERVATION_ACTIONS,
     PLATFORMS,
@@ -42,12 +42,10 @@ from .models import (
     SAFE_NOTE_ID_RE,
     VISIBILITY_CHECKERS,
     VISIBILITY_RESULTS,
-    Cue,
-    CueComment,
-    CueImage,
     KeywordProfile,
     Observation,
 )
+from .sources import manual
 
 TOKEN_HEADER = "X-Cuecraft-Token"
 MAX_BODY = 256 * 1024
@@ -71,12 +69,10 @@ _IMAGE_EXT_MIMES: tuple[tuple[str, str], ...] = (
     ("gif", "image/gif"),
 )
 _IDX_RE = re.compile(r"^[0-9]{1,4}$")
-_XHS_PATH_ID_RE = re.compile(r"/(?:explore|discovery/item|item)/([0-9a-fA-F]{24})(?:/|$)")
-_XHS_PROFILE_NOTE_RE = re.compile(
-    r"/user/profile/[0-9a-fA-F]{24}/([0-9a-fA-F]{24})(?:/|$)"
-)
-_HEX24_RE = re.compile(r"(?<![0-9a-fA-F])([0-9a-fA-F]{24})(?![0-9a-fA-F])")
 _STRIP_QUERY_KEYS = frozenset({"xsec_token", "xsec_source"})
+_IMAGE_READ_CHUNK = 64 * 1024
+_SQLITE_INT64_MIN = -(2**63)
+_SQLITE_INT64_MAX = 2**63 - 1
 
 DraftCallback = Callable[..., Any]
 
@@ -138,58 +134,113 @@ def _sanitize_public_url(raw_url: str) -> str:
     return urlunsplit((sp.scheme, sp.netloc, sp.path, new_query, ""))
 
 
-def _extract_xhs_note_from_url(raw_url: str) -> tuple[str, str, str] | None:
-    """从链接中提取 24 位小红书 hex note_id，返回 (note_id, origin, canonical_url)。"""
-    text = raw_url.strip()
-    if not text:
-        return None
-    sp = urlsplit(text)
-    target_path = sp.path or text
-    match = _XHS_PATH_ID_RE.search(target_path) or _XHS_PROFILE_NOTE_RE.search(target_path)
-    if match is not None:
-        note_id = match.group(1).lower()
-    else:
-        candidates = _HEX24_RE.findall(target_path)
-        if not candidates:
-            return None
-        note_id = candidates[-1].lower()
-    host = sp.netloc.lower()
-    origin = "www.rednote.com" if host in ("www.rednote.com", "rednote.com") else (
-        "www.xiaohongshu.com"
-    )
-    canonical_url = f"https://{origin}/explore/{note_id}"
-    return note_id, origin, canonical_url
-
-
-def _find_cached_image(
-    images_dir: Path, platform: str, note_id: str, idx: int
-) -> tuple[Path, str] | None:
-    """仅按严格白名单参数现拼本地图片路径，绝不使用数据库路径字段。"""
+def _open_cached_image_fd(
+    images_dir: Path,
+    platform: str,
+    note_id: str,
+    idx: int,
+    *,
+    max_bytes: int,
+) -> tuple[int, str] | None:
+    """仅按白名单参数现拼路径，使用 O_NOFOLLOW 打开并对同一 fd 执行 fstat 校验。"""
     if (
         platform not in PLATFORMS
         or not SAFE_NOTE_ID_RE.fullmatch(note_id)
         or isinstance(idx, bool)
         or not isinstance(idx, int)
         or idx < 0
+        or max_bytes <= 0
     ):
         return None
     try:
+        if images_dir.is_symlink():
+            return None
         root = images_dir.resolve()
     except OSError:
         return None
-    note_dir = images_dir / platform / note_id
+
+    plat_dir = root / platform
+    note_dir = plat_dir / note_id
+    try:
+        if plat_dir.is_symlink() or note_dir.is_symlink():
+            return None
+    except OSError:
+        return None
+
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     for ext, mime in _IMAGE_EXT_MIMES:
         candidate = note_dir / f"{idx}.{ext}"
         try:
-            if candidate.is_symlink() or not candidate.is_file():
-                continue
-            resolved = candidate.resolve()
-            if not resolved.is_relative_to(root):
-                continue
+            fd = os.open(candidate, open_flags)
         except OSError:
             continue
-        return resolved, mime
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size < 0 or st.st_size > max_bytes:
+                os.close(fd)
+                continue
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            continue
+        return fd, mime
     return None
+
+
+def _probe_cached_image_mime(
+    images_dir: Path,
+    platform: str,
+    note_id: str,
+    idx: int,
+    *,
+    max_bytes: int,
+) -> str | None:
+    opened = _open_cached_image_fd(
+        images_dir, platform, note_id, idx, max_bytes=max_bytes
+    )
+    if opened is None:
+        return None
+    fd, mime = opened
+    with contextlib.suppress(OSError):
+        os.close(fd)
+    return mime
+
+
+def _read_cached_image_bytes(
+    images_dir: Path,
+    platform: str,
+    note_id: str,
+    idx: int,
+    *,
+    max_bytes: int,
+) -> tuple[bytes, str] | None:
+    opened = _open_cached_image_fd(
+        images_dir, platform, note_id, idx, max_bytes=max_bytes
+    )
+    if opened is None:
+        return None
+    fd, mime = opened
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        while True:
+            chunk = os.read(fd, _IMAGE_READ_CHUNK)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+            chunks.append(chunk)
+    except OSError:
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    return b"".join(chunks), mime
 
 
 def _parse_json_list(raw: Any) -> list[Any]:
@@ -337,6 +388,8 @@ def _expect_opt_int(payload: dict[str, Any], key: str, *, default: int | None = 
         return None
     if isinstance(val, bool) or not isinstance(val, int):
         raise _BadRequestError(f"参数 {key} 必须是整数")
+    if val < _SQLITE_INT64_MIN or val > _SQLITE_INT64_MAX:
+        raise OverflowError(f"参数 {key} 超出 64 位整数范围")
     return val
 
 
@@ -370,11 +423,11 @@ def _make_handler(
             return (self.headers.get("Host") or "") in self._allowed_hosts()
 
         def _origin_ok(self) -> bool:
-            origin = self.headers.get("Origin")
-            if origin is None:
-                return True
-            allowed = {f"http://{h}" for h in self._allowed_hosts()}
-            return origin in allowed
+            host = self.headers.get("Host") or ""
+            origin = self.headers.get("Origin") or ""
+            if not host or not origin:
+                return False
+            return host in self._allowed_hosts() and origin == f"http://{host}"
 
         def _send(
             self,
@@ -501,8 +554,14 @@ def _make_handler(
                 )
                 return
 
-            found = _find_cached_image(cfg.images_dir, platform, note_id, int(idx_raw))
-            if found is None:
+            loaded = _read_cached_image_bytes(
+                cfg.images_dir,
+                platform,
+                note_id,
+                int(idx_raw),
+                max_bytes=cfg.images.max_bytes,
+            )
+            if loaded is None:
                 self._send(
                     HTTPStatus.NOT_FOUND,
                     b"not found",
@@ -511,18 +570,7 @@ def _make_handler(
                 )
                 return
 
-            img_path, mime = found
-            try:
-                data = img_path.read_bytes()
-            except OSError:
-                self._send(
-                    HTTPStatus.NOT_FOUND,
-                    b"not found",
-                    "text/plain; charset=utf-8",
-                    extra_headers=corp,
-                )
-                return
-
+            data, mime = loaded
             self._send(HTTPStatus.OK, data, mime, extra_headers=corp)
 
         def do_POST(self) -> None:
@@ -580,8 +628,23 @@ def _make_handler(
             except _NotFoundError as e:
                 self._json(HTTPStatus.NOT_FOUND, {"error": str(e)})
                 return
+            except ConflictError as e:
+                self._json(
+                    HTTPStatus.CONFLICT,
+                    {"error": str(e) or "并发状态冲突，请刷新后重试"},
+                )
+                return
             except (_BadRequestError, ConfigError) as e:
                 self._json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
+                return
+            except OverflowError:
+                self._json(HTTPStatus.BAD_REQUEST, {"error": "整数参数超出有效范围"})
+                return
+            except sqlite3.OperationalError as e:
+                self._json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"error": f"数据库暂时繁忙，请稍后重试（{e}）"},
+                )
                 return
 
             if result is not None:
@@ -707,8 +770,14 @@ def _make_handler(
             images_out: list[dict[str, Any]] = []
             for img in detail["images"]:
                 idx = int(img["idx"])
-                cached = _find_cached_image(cfg.images_dir, platform, note_id, idx)
-                has_local = img.get("fetch_status") == "ok" and cached is not None
+                cached_mime = _probe_cached_image_mime(
+                    cfg.images_dir,
+                    platform,
+                    note_id,
+                    idx,
+                    max_bytes=cfg.images.max_bytes,
+                )
+                has_local = img.get("fetch_status") == "ok" and cached_mime is not None
                 local_url = (
                     f"/img/{platform}/{note_id}/{idx}?t={token}" if has_local else None
                 )
@@ -716,7 +785,11 @@ def _make_handler(
                     {
                         "idx": idx,
                         "local_url": local_url,
-                        "mime": cached[1] if cached is not None else str(img.get("mime") or ""),
+                        "mime": (
+                            cached_mime
+                            if cached_mime is not None
+                            else str(img.get("mime") or "")
+                        ),
                         "bytes": img.get("bytes"),
                         "fetch_status": str(img.get("fetch_status") or "pending"),
                         "fetch_error": str(img.get("fetch_error") or ""),
@@ -732,14 +805,23 @@ def _make_handler(
                 if drow is not None:
                     draft_out = _serialize_draft(drow)
 
+            if profile.mode == "observe":
+                observations_out = [
+                    {**obs, "draft_id": None, "draft_visible": 0}
+                    for obs in detail["observations"]
+                ]
+            else:
+                observations_out = detail["observations"]
+
             has_applied = db.latest_applied_skill(conn, profile.slug) is not None
             return {
+                "profile_key": profile.slug,
                 "mode": profile.mode,
                 "has_applied_skill": has_applied,
                 "cue": cue_out,
                 "images": images_out,
                 "comments": detail["comments"],
-                "observations": detail["observations"],
+                "observations": observations_out,
                 "deliveries": detail["deliveries"],
                 "draft": draft_out,
             }
@@ -953,25 +1035,11 @@ def _make_handler(
                 raise _BadRequestError("参数 image_texts 必须是字符串列表或多行文本")
 
             raw_comments = payload.get("comments")
-            parsed_comments: list[tuple[str, str, str, int | None]] = []
+            validated_comments: list[str | dict[str, Any]] = []
             if isinstance(raw_comments, list):
-                for idx, item in enumerate(raw_comments):
-                    if isinstance(item, str):
-                        txt = item.strip()
-                        if txt:
-                            parsed_comments.append((f"mc_{idx + 1}", txt, "", None))
-                    elif isinstance(item, dict):
-                        txt = str(item.get("text") or "").strip()
-                        if txt:
-                            cid = str(item.get("comment_id") or f"mc_{idx + 1}").strip()
-                            cname = str(item.get("author_name") or "").strip()
-                            likes = item.get("likes")
-                            likes_int = (
-                                likes
-                                if isinstance(likes, int) and not isinstance(likes, bool)
-                                else None
-                            )
-                            parsed_comments.append((cid, txt, cname, likes_int))
+                for item in raw_comments:
+                    if isinstance(item, (str, dict)):
+                        validated_comments.append(item)
                     else:
                         raise _BadRequestError("参数 comments 元素格式不合法")
             elif raw_comments is not None:
@@ -980,79 +1048,25 @@ def _make_handler(
             if not (title or body or raw_url or image_texts):
                 raise _BadRequestError("请至少提供标题、正文、原帖链接或图片文字中的一项")
 
-            now = int(time.time())
-            xhs_match = _extract_xhs_note_from_url(raw_url)
-            if xhs_match is not None:
-                note_id, origin, canonical_url = xhs_match
-                platform = "xiaohongshu"
-            else:
-                platform = "manual"
-                note_id = f"m_{uuid.uuid4().hex[:16]}"
-                sp = urlsplit(raw_url)
-                if raw_url and sp.scheme.lower() in ("http", "https") and sp.netloc:
-                    origin = sp.netloc.lower()
-                    canonical_url = _sanitize_public_url(raw_url)
-                else:
-                    origin = ""
-                    canonical_url = f"manual://{note_id}"
+            try:
+                platform, note_id, is_new = manual.import_manual_cue(
+                    conn,
+                    profile,
+                    title=title,
+                    body=body,
+                    url=raw_url,
+                    image_texts=image_texts,
+                    comments=validated_comments,
+                    author_name=author_name,
+                    source_keyword="手工导入",
+                )
+            except ValueError as e:
+                raise _BadRequestError(str(e)) from e
 
-            note_type = "image" if image_texts else "unknown"
-            cue = Cue(
-                platform=platform,
-                note_id=note_id,
-                origin=origin,
-                url=canonical_url,
-                note_type=note_type,
-                title=title,
-                body=body,
-                author_name=author_name,
-                comments_count=len(parsed_comments) if parsed_comments else None,
-                content_fetched_at=now,
-            )
-            created_cue = db.upsert_cue(conn, cue)
-
-            if image_texts:
-                imgs = [
-                    CueImage(
-                        idx=idx,
-                        url="",
-                        fetch_status="pending",
-                        ocr_text=txt,
-                        ocr_backend="manual",
-                        ocr_status="ok",
-                        ocr_at=now,
-                    )
-                    for idx, txt in enumerate(image_texts)
-                ]
-                db.save_images(conn, platform, note_id, imgs)
-
-            if parsed_comments:
-                c_models = [
-                    CueComment(
-                        platform=platform,
-                        note_id=note_id,
-                        comment_id=cid,
-                        text=txt,
-                        author_name=cname,
-                        likes=likes_int,
-                        rank=idx,
-                        fetched_at=now,
-                    )
-                    for idx, (cid, txt, cname, likes_int) in enumerate(parsed_comments)
-                ]
-                db.save_comments(conn, c_models)
-
-            enqueued = db.enqueue(
-                conn,
-                profile.slug,
-                platform,
-                note_id,
-                source_keyword="手工导入",
-            )
             return {
                 "platform": platform,
                 "note_id": note_id,
-                "is_new": bool(created_cue or enqueued),
+                "is_new": bool(is_new),
             }
 
         def _api_draft(

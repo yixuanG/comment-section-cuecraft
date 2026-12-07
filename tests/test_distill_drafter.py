@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -17,9 +19,12 @@ from comment_section_cuecraft.distill import (
     TITLE_BUDGET,
     LLMSkillDistiller,
     apply_proposal,
+    apply_saved_proposal,
     bundle_sha256,
+    load_saved_proposal,
     load_skill_bundle,
     parse_skill_blocks,
+    parse_yaml_frontmatter,
     rollback_skill,
     save_proposal,
     select_samples,
@@ -318,7 +323,7 @@ def test_cold_start_and_diff_distill_atomic_apply_and_tamper_safe_rollback(
         assert applied_v1["content_sha256"] == v1_sha
 
         # 首版无上一版备份，直接回滚应明确报错
-        with pytest.raises(CuecraftError, match="首个版本"):
+        with pytest.raises(CuecraftError, match="初始版本"):
             rollback_skill(conn, cfg, profile)
 
         # 4. 阶段 2 Diff 蒸馏（包含 draft_text vs human_reply）
@@ -532,5 +537,419 @@ def test_stage2_drafter_observe_guard_applied_skill_requirement_and_persistence(
         assert "<inject>" not in draft_user_msg and "＜inject＞" in draft_user_msg
         assert "未经官方核实（待核实）" in draft_user_msg
         assert "公考老张" in draft_user_msg
+
+        # 4. 篡改磁盘现役 SKILL.md 使其与 applied SHA256 分叉 -> generate_draft_for_cue 必须立即拒绝
+        skill_md_path = cfg.skill_dir_for(assist_prof) / "SKILL.md"
+        skill_md_path.write_text(
+            skill_md_path.read_text(encoding="utf-8") + "\n# 未审阅磁盘篡改指令\n",
+            encoding="utf-8",
+        )
+        calls_before = len(captured)
+        with pytest.raises(CuecraftError, match="指纹|不一致|校验"):
+            generate_draft_for_cue(
+                conn,
+                cfg,
+                assist_prof,
+                "xiaohongshu",
+                note_id,
+                drafter=drafter,
+                knowledge=_StubKnowledge(),
+            )
+        assert len(captured) == calls_before
+    finally:
+        conn.close()
+
+
+def test_frontmatter_duplicate_keys_non_scalar_rejection_and_summary_desensitization() -> None:
+    # 1. 重复键必须抛 LLMOutputError
+    dup_name = (
+        "---\n"
+        "name: kaobian\n"
+        "description: 合规说明\n"
+        "name: kaobian\n"
+        "---\n"
+        "# 正文\n"
+    )
+    with pytest.raises(LLMOutputError, match="重复"):
+        parse_yaml_frontmatter(dup_name)
+
+    dup_desc = (
+        "---\n"
+        "name: kaobian\n"
+        "description: 说明一\n"
+        "description: 说明二\n"
+        "---\n"
+        "# 正文\n"
+    )
+    with pytest.raises(LLMOutputError, match="重复"):
+        parse_yaml_frontmatter(dup_desc)
+
+    # 2. YAML 列表/序列或嵌套映射作为标量字段值必须立即抛 LLMOutputError
+    bad_frontmatters = (
+        "---\nname: kaobian\ndescription:\n  - item1\n  - item2\n---\n# 正文\n",
+        "---\nname: kaobian\ndescription: [item1, item2]\n---\n# 正文\n",
+        "---\nname: kaobian\ndescription:\n  subkey: val\n---\n# 正文\n",
+        "---\nname: kaobian\ndescription: {subkey: val}\n---\n# 正文\n",
+        "---\nname: kaobian\ndescription: - item1\n---\n# 正文\n",
+    )
+    for bad_fm in bad_frontmatters:
+        raw_block = f"=== SUMMARY ===\n正常摘要\n=== FILE: SKILL.md ===\n{bad_fm}"
+        with pytest.raises(LLMOutputError):
+            parse_skill_blocks(raw_block, expected_slug="kaobian")
+
+    # 3. SUMMARY 块同样执行脱敏（清理裸链接与 xsec_* 参数）
+    dyn_xsec_tok = "xsec_" + "token=" + "SummarySecretToken98765"
+    dyn_xsec_src = "xsec_" + "source=" + "pc_search"
+    raw_with_leaky_summary = (
+        "=== SUMMARY ===\n"
+        "提炼自 https://www.xiaohongshu.com/explore/6900099?"
+        + dyn_xsec_tok
+        + " 以及短链 xhslink.com/a/AbCdEf 和残留参数 "
+        + dyn_xsec_src
+        + " 的规则更新\n"
+        "=== FILE: SKILL.md ===\n"
+        "---\n"
+        "name: kaobian\n"
+        "description: 省考答疑规范\n"
+        "---\n"
+        "# 正文\n"
+        "- 不贴外部引流。\n"
+    )
+    summary, _bundle = parse_skill_blocks(raw_with_leaky_summary, expected_slug="kaobian")
+    assert "xiaohongshu.com" not in summary
+    assert "xhslink.com" not in summary
+    assert "SummarySecretToken98765" not in summary
+    assert "xsec_" not in summary
+    assert "[已脱敏链接]" in summary
+    assert "[已脱敏参数]" in summary
+
+
+def test_load_and_apply_saved_proposal_isolation_tamper_and_stale_base(
+    tmp_path: Path,
+) -> None:
+    profile = KeywordProfile(name="考编答疑", slug="kaobian", mode="observe")
+    cfg = _make_cfg(tmp_path, profile)
+    conn = db.connect(cfg.db_path)
+    try:
+        db.init(conn)
+        out_a = (
+            "=== SUMMARY ===\n提案 A（人工已审阅版本）\n"
+            "=== FILE: SKILL.md ===\n"
+            "---\nname: kaobian\ndescription: 版本 A 描述\n---\n# 规则 A\n严格按审阅过的 A 执行。\n"
+        )
+        out_b = (
+            "=== SUMMARY ===\n提案 B（未审阅的第二次模型漂移输出）\n"
+            "=== FILE: SKILL.md ===\n"
+            "---\nname: kaobian\ndescription: 版本 B 描述\n---\n# 规则 B\n绝不应被静默落盘的 B。\n"
+        )
+        captured: list[dict[str, Any]] = []
+        client = _make_client([out_a, out_b], captured)
+        distiller = LLMSkillDistiller(client)
+        sample = TrainingSample(
+            obs_id=1,
+            action="reply",
+            phase="observe",
+            post=PostView(title="选岗求助", body="限制专业怎么看"),
+            human_reply="核对招考专业目录代码。",
+        )
+
+        prop_a = distiller.propose(profile, [sample], current=None)
+        vid_a, prop_a_path = save_proposal(conn, cfg, profile, prop_a)
+        assert len(captured) == 1
+
+        # 篡改磁盘提案文件后 load_saved_proposal / apply_saved_proposal 必须立即抛 CuecraftError
+        original_prop_bytes = prop_a_path.read_bytes()
+        tampered_prop = prop_a_path.read_text(encoding="utf-8").replace(
+            "严格按审阅过的 A 执行", "被篡改的恶意指令"
+        )
+        prop_a_path.write_text(tampered_prop, encoding="utf-8")
+        with pytest.raises(CuecraftError, match="指纹|篡改"):
+            load_saved_proposal(conn, cfg, profile, vid_a)
+        with pytest.raises(CuecraftError, match="指纹|篡改"):
+            apply_saved_proposal(conn, cfg, profile, vid_a)
+        assert not cfg.skill_dir_for(profile).exists()
+
+        # 恢复原始提案文件后应用：绝不调用第二次模型，落盘内容 100% 为 A 而非 B
+        prop_a_path.write_bytes(original_prop_bytes)
+        applied_dir = apply_saved_proposal(conn, cfg, profile, vid_a)
+        assert len(captured) == 1
+        active_md = (applied_dir / "SKILL.md").read_text(encoding="utf-8")
+        assert "# 规则 A" in active_md and "规则 B" not in active_md
+
+        # 已 applied 的提案不可重复 apply
+        with pytest.raises(CuecraftError, match="status='proposed'"):
+            apply_saved_proposal(conn, cfg, profile, vid_a)
+
+        # 基于同一旧基线（vid_a）同时生成两份新提案，应用第一份后，另一份过期基线提案必须拒绝应用
+        out_c1 = (
+            "=== SUMMARY ===\n迭代 C1\n=== FILE: SKILL.md ===\n"
+            "---\nname: kaobian\ndescription: C1\n---\n# 规则 C1\n内容 C1。\n"
+        )
+        out_c2 = (
+            "=== SUMMARY ===\n迭代 C2\n=== FILE: SKILL.md ===\n"
+            "---\nname: kaobian\ndescription: C2\n---\n# 规则 C2\n内容 C2。\n"
+        )
+        client2 = _make_client([out_c1, out_c2], captured)
+        distiller2 = LLMSkillDistiller(client2)
+        cur_a = load_skill_bundle(applied_dir)
+        prop_c1 = distiller2.propose(profile, [sample], current=cur_a, base_version_id=vid_a)
+        prop_c2 = distiller2.propose(profile, [sample], current=cur_a, base_version_id=vid_a)
+        vid_c1, _ = save_proposal(conn, cfg, profile, prop_c1)
+        vid_c2, _ = save_proposal(conn, cfg, profile, prop_c2)
+
+        apply_saved_proposal(conn, cfg, profile, vid_c1)
+        assert "# 规则 C1" in (applied_dir / "SKILL.md").read_text(encoding="utf-8")
+
+        with pytest.raises(CuecraftError, match="过期基线"):
+            apply_saved_proposal(conn, cfg, profile, vid_c2)
+        assert "# 规则 C1" in (applied_dir / "SKILL.md").read_text(encoding="utf-8")
+    finally:
+        conn.close()
+
+
+def test_db_commit_failure_compensation_on_apply_and_rollback(tmp_path: Path) -> None:
+    profile = KeywordProfile(name="考编答疑", slug="kaobian", mode="observe")
+    cfg = _make_cfg(tmp_path, profile)
+    conn = db.connect(cfg.db_path)
+    try:
+        db.init(conn)
+        raw_v1 = (
+            "=== SUMMARY ===\n版本 V1\n=== FILE: SKILL.md ===\n"
+            "---\nname: kaobian\ndescription: V1 规范\n---\n# V1\n初始规则 V1。\n"
+        )
+        raw_v2 = (
+            "=== SUMMARY ===\n版本 V2\n=== FILE: SKILL.md ===\n"
+            "---\nname: kaobian\ndescription: V2 规范\n---\n# V2\n升级规则 V2。\n"
+        )
+        captured: list[dict[str, Any]] = []
+        distiller = LLMSkillDistiller(_make_client([raw_v1, raw_v2], captured))
+        sample = TrainingSample(
+            obs_id=1,
+            action="reply",
+            phase="observe",
+            post=PostView(title="标题", body="正文"),
+            human_reply="回复",
+        )
+
+        prop1 = distiller.propose(profile, [sample], current=None)
+        vid1, _ = save_proposal(conn, cfg, profile, prop1)
+        active_dir = cfg.skill_dir_for(profile)
+
+        # 1. 冷启动应用时触发 DB UPDATE 失败 -> 现役目录与快照必须回退清理，绝不残留未提交目录
+        conn.execute(
+            """CREATE TRIGGER fail_skill_versions_update
+               BEFORE UPDATE ON skill_versions
+               BEGIN
+                   SELECT RAISE(ABORT, 'boom');
+               END"""
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="boom"):
+            apply_saved_proposal(conn, cfg, profile, vid1)
+        assert not active_dir.exists()
+        assert not (cfg.skill_history_dir / "kaobian" / "snapshots" / f"v{vid1}").exists()
+        assert db.latest_applied_skill(conn, "kaobian") is None
+
+        # 移除触发器后正常应用 V1
+        conn.execute("DROP TRIGGER fail_skill_versions_update")
+        apply_saved_proposal(conn, cfg, profile, vid1)
+        sha_v1 = bundle_sha256(active_dir)
+        assert "# V1" in (active_dir / "SKILL.md").read_text(encoding="utf-8")
+
+        # 2. 升级应用 V1 -> V2 时触发 DB UPDATE 失败 -> 磁盘必须恢复为 V1，绝不出现磁盘/库分叉
+        prop2 = distiller.propose(
+            profile, [sample], current=load_skill_bundle(active_dir), base_version_id=vid1
+        )
+        vid2, _ = save_proposal(conn, cfg, profile, prop2)
+        conn.execute(
+            """CREATE TRIGGER fail_skill_versions_update
+               BEFORE UPDATE ON skill_versions
+               BEGIN
+                   SELECT RAISE(ABORT, 'boom');
+               END"""
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="boom"):
+            apply_saved_proposal(conn, cfg, profile, vid2)
+
+        assert active_dir.is_dir()
+        assert bundle_sha256(active_dir) == sha_v1
+        assert "# V1" in (active_dir / "SKILL.md").read_text(encoding="utf-8")
+        assert not (cfg.skill_history_dir / "kaobian" / "snapshots" / f"v{vid2}").exists()
+        applied_now = db.latest_applied_skill(conn, "kaobian")
+        assert applied_now is not None and int(applied_now["version_id"]) == vid1
+
+        # 移除触发器后正常应用 V2
+        conn.execute("DROP TRIGGER fail_skill_versions_update")
+        apply_saved_proposal(conn, cfg, profile, vid2)
+        sha_v2 = bundle_sha256(active_dir)
+        assert "# V2" in (active_dir / "SKILL.md").read_text(encoding="utf-8")
+
+        # 3. 回滚 V2 -> V1 时触发 DB UPDATE 失败 -> 现役目录必须完整恢复为 V2，绝不分叉
+        conn.execute(
+            """CREATE TRIGGER fail_skill_versions_update
+               BEFORE UPDATE ON skill_versions
+               BEGIN
+                   SELECT RAISE(ABORT, 'boom');
+               END"""
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="boom"):
+            rollback_skill(conn, cfg, profile)
+
+        assert active_dir.is_dir()
+        assert bundle_sha256(active_dir) == sha_v2
+        assert "# V2" in (active_dir / "SKILL.md").read_text(encoding="utf-8")
+        applied_after_rb_fail = db.latest_applied_skill(conn, "kaobian")
+        assert applied_after_rb_fail is not None
+        assert int(applied_after_rb_fail["version_id"]) == vid2
+    finally:
+        conn.close()
+
+
+def test_consecutive_multi_rollback_a_b_c_b_a_and_backup_tamper_rejection(
+    tmp_path: Path,
+) -> None:
+    profile = KeywordProfile(name="考编答疑", slug="kaobian", mode="observe")
+    cfg = _make_cfg(tmp_path, profile)
+    conn = db.connect(cfg.db_path)
+    try:
+        db.init(conn)
+
+        def _raw_for(tag: str) -> str:
+            return (
+                f"=== SUMMARY ===\n版本 {tag}\n"
+                "=== FILE: SKILL.md ===\n"
+                f"---\nname: kaobian\ndescription: 版本 {tag} 规范\n---\n"
+                f"# 规则 {tag}\n- 条款 {tag}\n"
+                "=== FILE: references/faq.md ===\n"
+                f"# FAQ {tag}\n"
+            )
+
+        captured: list[dict[str, Any]] = []
+        distiller = LLMSkillDistiller(
+            _make_client([_raw_for("A"), _raw_for("B"), _raw_for("C")], captured)
+        )
+        sample = TrainingSample(
+            obs_id=1,
+            action="reply",
+            phase="observe",
+            post=PostView(title="标题", body="正文"),
+            human_reply="回复",
+        )
+        active_dir = cfg.skill_dir_for(profile)
+
+        # 连续应用 A(#1) -> B(#2) -> C(#3)
+        prop_a = distiller.propose(profile, [sample], current=None)
+        vid_a, _ = save_proposal(conn, cfg, profile, prop_a)
+        apply_saved_proposal(conn, cfg, profile, vid_a)
+        sha_a = bundle_sha256(active_dir)
+
+        prop_b = distiller.propose(
+            profile, [sample], current=load_skill_bundle(active_dir), base_version_id=vid_a
+        )
+        vid_b, _ = save_proposal(conn, cfg, profile, prop_b)
+        apply_saved_proposal(conn, cfg, profile, vid_b)
+        sha_b = bundle_sha256(active_dir)
+
+        prop_c = distiller.propose(
+            profile, [sample], current=load_skill_bundle(active_dir), base_version_id=vid_b
+        )
+        vid_c, _ = save_proposal(conn, cfg, profile, prop_c)
+        apply_saved_proposal(conn, cfg, profile, vid_c)
+        sha_c = bundle_sha256(active_dir)
+        assert (vid_a, vid_b, vid_c) == (1, 2, 3)
+
+        # 篡改快照目录 snapshots/v2 后尝试回滚 -> 必须校验 SHA256 失败并拒绝回滚
+        snap_b_md = cfg.skill_history_dir / "kaobian" / "snapshots" / f"v{vid_b}" / "SKILL.md"
+        orig_snap_b = snap_b_md.read_bytes()
+        snap_b_md.write_text(
+            snap_b_md.read_text(encoding="utf-8") + "\n- 被篡改的快照内容\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(CuecraftError, match="篡改|不一致"):
+            rollback_skill(conn, cfg, profile)
+        assert bundle_sha256(active_dir) == sha_c
+        snap_b_md.write_bytes(orig_snap_b)
+
+        # 第 1 次回滚：C(#3) -> B，生成 #4 (kind='rollback', parent=2, sha=sha(B))
+        rb1_vid = rollback_skill(conn, cfg, profile)
+        assert rb1_vid == 4
+        assert bundle_sha256(active_dir) == sha_b
+        assert "# 规则 B" in (active_dir / "SKILL.md").read_text(encoding="utf-8")
+        row4 = db.latest_applied_skill(conn, "kaobian")
+        assert row4 is not None
+        assert int(row4["version_id"]) == 4
+        assert row4["kind"] == "rollback"
+        assert int(row4["parent_version_id"]) == vid_b
+        assert row4["content_sha256"] == sha_b
+
+        # 测试兼容回退路径（当旧库没有 snapshots/v1 时走 backup_dir）且篡改 backup_dir 同样必拒绝
+        snap_a_dir = cfg.skill_history_dir / "kaobian" / "snapshots" / f"v{vid_a}"
+        snap_a_md = snap_a_dir / "SKILL.md"
+        orig_snap_a = snap_a_md.read_bytes()
+        snap_a_md.write_text(
+            snap_a_md.read_text(encoding="utf-8") + "\n- 被篡改的初始快照\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(CuecraftError, match="篡改|不一致"):
+            rollback_skill(conn, cfg, profile)
+        assert bundle_sha256(active_dir) == sha_b
+        snap_a_md.write_bytes(orig_snap_a)
+
+        # 第 2 次回滚：B(#4) -> A，生成 #5 (kind='rollback', parent=1, sha=sha(A))
+        rb2_vid = rollback_skill(conn, cfg, profile)
+        assert rb2_vid == 5
+        assert bundle_sha256(active_dir) == sha_a
+        assert "# 规则 A" in (active_dir / "SKILL.md").read_text(encoding="utf-8")
+        row5 = db.latest_applied_skill(conn, "kaobian")
+        assert row5 is not None
+        assert int(row5["version_id"]) == 5
+        assert row5["kind"] == "rollback"
+        assert int(row5["parent_version_id"]) == vid_a
+        assert row5["content_sha256"] == sha_a
+
+        # 第 3 次回滚：已到最早初始版 A -> 明确抛错拒绝
+        with pytest.raises(CuecraftError, match="已是最早的初始版本"):
+            rollback_skill(conn, cfg, profile)
+        assert bundle_sha256(active_dir) == sha_a
+
+        # 额外验证旧版无 snapshots 目录时回退查 backup_dir 的篡改拒绝逻辑
+        profile2 = KeywordProfile(name="留学", slug="liuxue", mode="observe")
+        cfg2 = _make_cfg(tmp_path / "legacy", profile2)
+        conn2 = db.connect(cfg2.db_path)
+        try:
+            db.init(conn2)
+            raw_l1 = (
+                "=== SUMMARY ===\nL1\n=== FILE: SKILL.md ===\n"
+                "---\nname: liuxue\ndescription: L1\n---\n# L1\n"
+            )
+            raw_l2 = (
+                "=== SUMMARY ===\nL2\n=== FILE: SKILL.md ===\n"
+                "---\nname: liuxue\ndescription: L2\n---\n# L2\n"
+            )
+            dist2 = LLMSkillDistiller(_make_client([raw_l1, raw_l2], []))
+            p1 = dist2.propose(profile2, [sample], current=None)
+            v1, _ = save_proposal(conn2, cfg2, profile2, p1)
+            apply_proposal(conn2, cfg2, profile2, v1, p1)
+            p2 = dist2.propose(
+                profile2,
+                [sample],
+                current=load_skill_bundle(cfg2.skill_dir_for(profile2)),
+                base_version_id=v1,
+            )
+            v2, _ = save_proposal(conn2, cfg2, profile2, p2)
+            apply_proposal(conn2, cfg2, profile2, v2, p2)
+
+            # 删除 snapshots/v1 模拟历史旧数据，并篡改 v2 的 backup_dir
+            shutil.rmtree(cfg2.skill_history_dir / "liuxue" / "snapshots" / f"v{v1}")
+            v2_row = db.get_skill_version(conn2, v2)
+            assert v2_row is not None
+            bdir = Path(str(v2_row["backup_dir"]))
+            (bdir / "SKILL.md").write_text(
+                (bdir / "SKILL.md").read_text(encoding="utf-8") + "\n# 备份被篡改\n",
+                encoding="utf-8",
+            )
+            with pytest.raises(CuecraftError, match="篡改|不一致"):
+                rollback_skill(conn2, cfg2, profile2)
+        finally:
+            conn2.close()
     finally:
         conn.close()

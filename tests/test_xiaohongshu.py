@@ -129,11 +129,29 @@ def test_extract_images_priority_and_deduplication() -> None:
 def test_note_id_token_and_count_helpers() -> None:
     uid = "5f1000000000000000000001"
     assert xp.note_id_from(IMG_ID) == IMG_ID
+    assert xp.note_id_from(f"/explore/{IMG_ID}") == IMG_ID
+    assert xp.note_id_from(f"/discovery/item/{VID_ID}?xsec_token=TK1") == VID_ID
+    assert xp.note_id_from(f"https://xiaohongshu.com/explore/{IMG_ID}") == IMG_ID
     assert xp.note_id_from(f"https://www.xiaohongshu.com/explore/{IMG_ID}?xsec_token=TK1") == IMG_ID
+    assert xp.note_id_from(f"https://rednote.com/discovery/item/{VID_ID}") == VID_ID
     assert xp.note_id_from(f"https://www.rednote.com/discovery/item/{VID_ID}") == VID_ID
     assert xp.note_id_from(f"https://www.xiaohongshu.com/user/profile/{uid}/{IMG_ID}") == IMG_ID
     assert xp.note_id_from(f"https://www.xiaohongshu.com/user/profile/{uid}") is None
     assert xp.note_id_from("https://xhslink.com/a/short") is None
+
+    # 任意无关域名或伪造后缀域名一律返回 None
+    for non_xhs in (
+        f"https://example.com/explore/{IMG_ID}",
+        f"https://evilxiaohongshu.com/explore/{IMG_ID}",
+        f"https://xiaohongshu.com.evil.test/explore/{IMG_ID}",
+        f"//example.com/explore/{IMG_ID}",
+        f"example.com/explore/{IMG_ID}",
+        f"ftp://www.xiaohongshu.com/explore/{IMG_ID}",
+        f"分享链接 https://example.com/explore/{IMG_ID} 快看",
+    ):
+        assert xp.note_id_from(non_xhs) is None, f"无关链接必须拒绝：{non_xhs}"
+    assert xp.token_from(f"https://example.com/explore/{IMG_ID}?xsec_token=FAKE") == ("", "")
+
     assert (
         xp.note_id_from(f"78 小红书分享文案 https://www.xiaohongshu.com/explore/{IMG_ID}，快来看")
         == IMG_ID
@@ -145,6 +163,49 @@ def test_note_id_token_and_count_helpers() -> None:
     assert xp.parse_count("10万+") == 100000
     assert xp.parse_count("2,607") == 2607
     assert xp.parse_count("赞") is None
+
+
+def test_normalize_cue_recursively_strips_all_xsec_credentials() -> None:
+    dirty_note = {
+        **copy.deepcopy(IMAGE_ENTRY["note"]),
+        "xsecToken": "TOP_SECRET_TOK_1",
+        "xsec_token": "TOP_SECRET_TOK_2",
+        "xsecSource": "pc_search",
+        "xsec_source": "pc_feed",
+        "_xsec_debug": "INTERNAL_XSEC",
+        "shareUrl": f"https://www.xiaohongshu.com/explore/{IMG_ID}?xsec_token=URL_TOK&xsec_source=pc&foo=1",
+        "nested": {
+            "xsecToken": "NESTED_TOK",
+            "items": [
+                {"id": "1", "xsec_token": "LIST_TOK", "xsec_source": "LIST_SRC", "keep": "ok"},
+                {"_xsec_meta": "DROP_ME", "keep2": 42},
+            ],
+        },
+    }
+    cue = xp.normalize_cue(dirty_note, fetched_at=1796560000)
+    serialized = json.dumps(cue.raw, ensure_ascii=False)
+    for forbidden in (
+        "AB_TOKEN_IMAGE_1",
+        "TOP_SECRET_TOK_1",
+        "TOP_SECRET_TOK_2",
+        "INTERNAL_XSEC",
+        "URL_TOK",
+        "NESTED_TOK",
+        "LIST_TOK",
+        "LIST_SRC",
+        "DROP_ME",
+        "xsecToken",
+        "xsec_token",
+        "xsecSource",
+        "xsec_source",
+        "_xsec_",
+    ):
+        assert forbidden not in serialized
+    assert cue.raw["nested"]["items"][0]["keep"] == "ok"
+    assert cue.raw["nested"]["items"][1]["keep2"] == 42
+    assert "foo=1" in cue.raw["shareUrl"]
+    # 原输入字典未被就地破坏（不影响调用方后续提取 NoteAccess）
+    assert dirty_note["xsecToken"] == "TOP_SECRET_TOK_1"
 
 
 def test_card_refs_filters_non_notes_and_backfills_missing_token() -> None:
@@ -189,6 +250,18 @@ def test_verify_search_post_data_both_payload_formats_and_rejections() -> None:
 
     ok, app = xp.verify_search_post_data('{"keyword":"考编"}', p_default)
     assert ok is True and app["sort_by"] == "comprehensive"
+    assert (
+        xp.verify_search_post_data('{"keyword":"考编"}', p_default, expected_keyword="  考编 ")
+        == (True, app)
+    )
+    assert (
+        xp.verify_search_post_data('{"keyword":"留学"}', p_default, expected_keyword="考编")
+        == (False, {})
+    )
+    assert (
+        xp.verify_search_post_data('{"sort":"general"}', p_default, expected_keyword="考编")
+        == (False, {})
+    )
 
     # 2026 filters 数组格式（即使同时残留旧版默认 sort="general", note_type=0 也以 filters 为准）
     modern_payload = json.dumps(
@@ -384,7 +457,7 @@ def test_search_verifies_post_data_and_discards_pre_cutoff_and_superseded() -> N
 
     valid_post = json.dumps(
         {
-            "keyword": "留学",
+            "keyword": "新加坡 留学",
             "filters": [
                 {"type": "sort_type", "tags": ["time_descending"]},
                 {"type": "filter_note_time", "tags": ["一周内"]},
@@ -671,3 +744,147 @@ def test_login_xiaohongshu_uses_lock_and_closes_browser(tmp_path: Path, monkeypa
     with exclusive_lock(cfg.browser_lock_path("xiaohongshu")):
         with pytest.raises(LockBusy):
             login_xiaohongshu(cfg, input_fn=lambda: "", log=lambda _: None)
+
+
+def test_pre_clear_risk_not_dropped_and_keyword_mismatch_rejected() -> None:
+    prof = KeywordProfile(
+        name="考编",
+        slug="kaobian",
+        sort_by="latest",
+        note_type="all",
+        publish_time="week",
+    )
+
+    # 1. 首屏 /search/notes 在 clear_responses 前已命中 461 风控 -> 绝不静默清空，必抛 RiskControl
+    src_risk, page_risk = _make_source()
+    page_risk.sites["/search_result"] = {
+        "api": [_api_resp("/v1/search/notes", None, status=461)],
+    }
+    with pytest.raises(RiskControl):
+        src_risk.search(prof, "考编 求助", 5)
+    assert page_risk.cleared == []  # clear_responses 前即拦截
+
+    # 2. 首屏筛选响应的 keyword 与当前搜索词不一致 -> 抛 FilterNotApplied
+    src_kw1, page_kw1 = _make_source()
+    wrong_kw_post = json.dumps(
+        {
+            "keyword": "别的旧搜索词",
+            "filters": [
+                {"type": "sort_type", "tags": ["time_descending"]},
+                {"type": "filter_note_time", "tags": ["一周内"]},
+            ],
+        },
+        ensure_ascii=False,
+    )
+    page_kw1.sites["/search_result"] = {
+        "on_filter": [
+            [],
+            [
+                _api_resp(
+                    "/v1/search/notes",
+                    copy.deepcopy(SEARCH_MIXED["data"]),
+                    post_data=wrong_kw_post,
+                )
+            ],
+        ],
+    }
+    with pytest.raises(FilterNotApplied):
+        src_kw1.search(prof, "考编 求助", 5)
+
+    # 3. 首次筛选通过，但滚动翻页 (_scroll_search) 的 keyword 漂移不匹配 -> 抛 FilterNotApplied
+    src_kw2, page_kw2 = _make_source()
+    good_kw_post = json.dumps(
+        {
+            "keyword": "考编 求助",
+            "filters": [
+                {"type": "sort_type", "tags": ["time_descending"]},
+                {"type": "filter_note_time", "tags": ["一周内"]},
+            ],
+        },
+        ensure_ascii=False,
+    )
+    page_kw2.sites["/search_result"] = {
+        "on_filter": [
+            [],
+            [
+                _api_resp(
+                    "/v1/search/notes",
+                    {
+                        "has_more": True,
+                        "items": [
+                            {
+                                "id": IMG_ID,
+                                "model_type": "note",
+                                "note_card": {"type": "normal"},
+                            }
+                        ],
+                    },
+                    post_data=good_kw_post,
+                )
+            ],
+        ],
+        "on_scroll": [
+            [
+                _api_resp(
+                    "/v1/search/notes",
+                    {"has_more": False, "items": []},
+                    post_data=wrong_kw_post,
+                )
+            ]
+        ],
+    }
+    with pytest.raises(FilterNotApplied, match="翻页"):
+        src_kw2.search(prof, "考编 求助", 5)
+
+
+def test_visibility_check_expected_comment_id_priority_and_incomplete_truncation_unknown() -> None:
+    src, page = _make_source()
+
+    # 1. expected_comment_id 精确命中优先：即使 App 发送前大幅改写文字也能返回 ("visible", cid, 1.0)
+    entry_with_id = copy.deepcopy(IMAGE_ENTRY)
+    entry_with_id["comments"]["hasMore"] = False
+    page.sites[f"/explore/{IMG_ID}"] = {"state": {"note": entry_with_id}}
+
+    res_id, got_cid, sim_id = src.check_comment_visibility(
+        CueRef(platform="xiaohongshu", note_id=IMG_ID, xsec_token="TK1"),
+        "完全改写后的另一段定稿文字",
+        expected_comment_id="69100000000000000c000002",
+    )
+    assert (res_id, got_cid, sim_id) == ("visible", "69100000000000000c000002", 1.0)
+
+    # 2. 评论列表未查全（hasMore=True 且被 max_comments=2 截断，或滚动未收到 has_more=False）：
+    #    未命中时必须返回 "unknown"，绝不能误报为 "not_found"！
+    truncated_entry = copy.deepcopy(IMAGE_ENTRY)
+    truncated_entry["comments"]["hasMore"] = True
+    page.sites[f"/explore/{IMG_ID}"] = {
+        "state": {"note": truncated_entry},
+        "on_scroll": [],  # 滚动无后续响应，未收到 has_more=False
+    }
+
+    res_trunc_limit, cid_tl, _ = src.check_comment_visibility(
+        CueRef(platform="xiaohongshu", note_id=IMG_ID, xsec_token="TK1"),
+        "排在第100楼尚未加载出来的专业回复",
+        max_comments=2,
+    )
+    assert res_trunc_limit == "unknown" and cid_tl == ""
+
+    res_trunc_idle, cid_ti, _ = src.check_comment_visibility(
+        CueRef(platform="xiaohongshu", note_id=IMG_ID, xsec_token="TK1"),
+        "排在第100楼尚未加载出来的专业回复",
+        max_comments=50,
+    )
+    assert res_trunc_idle == "unknown" and cid_ti == ""
+
+    # 3. 平台明确返回 has_more=False 且未超出 max_comments 查全后，未命中才返回 "not_found"
+    page.sites[f"/explore/{IMG_ID}"] = {
+        "state": {"note": truncated_entry},
+        "on_scroll": [
+            [_api_resp("/v2/comment/page", {"has_more": False, "comments": []})],
+        ],
+    }
+    res_complete_nf, cid_nf, _ = src.check_comment_visibility(
+        CueRef(platform="xiaohongshu", note_id=IMG_ID, xsec_token="TK1"),
+        "查全全部评论后依然不存在的回复",
+        max_comments=50,
+    )
+    assert res_complete_nf == "not_found" and cid_nf == ""

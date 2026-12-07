@@ -12,10 +12,11 @@ import sqlite3
 import tempfile
 import time
 from collections.abc import Sequence
+from contextlib import AbstractContextManager
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import db
+from . import db, runner
 from .config import Config
 from .errors import CuecraftError, LLMOutputError
 from .llm_client import LLMClient, escape_untrusted
@@ -37,6 +38,7 @@ _BLOCK_HEADER_RE = re.compile(r"^===\s*(SUMMARY|FILE:\s*([^\r\n=]+?))\s*===\s*$"
 _SAFE_REF_PATH_RE = re.compile(r"^references/[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.md$")
 _SAFE_REF_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.md$")
 _FRONTMATTER_KEY_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$")
+_NESTED_MAP_LINE_RE = re.compile(r"^[^:\s#][^:#]*:(?:\s+.*|$)")
 
 # 轻量脱敏：清理裸露的小红书/Rednote 链接与临时会话查询凭证
 _XHS_URL_RE = re.compile(
@@ -167,6 +169,13 @@ def _unquote_yaml_scalar(val: str) -> str:
     return v
 
 
+def _is_yaml_non_scalar_line(stripped: str) -> bool:
+    """检测缩进续行是否为 YAML 列表项或嵌套键值映射。"""
+    if stripped == "-" or stripped.startswith(("- ", "-\t")):
+        return True
+    return bool(_NESTED_MAP_LINE_RE.match(stripped))
+
+
 def parse_yaml_frontmatter(skill_md: str) -> dict[str, str]:
     """纯标准库解析并校验 SKILL.md 顶部的 YAML frontmatter。"""
     text = (skill_md or "").lstrip("\ufeff")
@@ -199,6 +208,8 @@ def parse_yaml_frontmatter(skill_md: str) -> dict[str, str]:
         if not m:
             raise LLMOutputError(f"SKILL.md frontmatter 语法不合法：{raw_line!r}")
         key, rest = m.group(1), m.group(2).strip()
+        if key in data:
+            raise LLMOutputError(f"SKILL.md frontmatter 存在重复键：{key!r}")
         i += 1
 
         if rest in ("|", "|-", "|+", ">", ">-", ">+"):
@@ -219,16 +230,40 @@ def parse_yaml_frontmatter(skill_md: str) -> dict[str, str]:
         elif rest == "":
             cont_lines: list[str] = []
             while i < len(fm_lines) and (not fm_lines[i].strip() or fm_lines[i][0].isspace()):
-                if fm_lines[i].strip():
-                    cont_lines.append(fm_lines[i].strip())
+                nxt_stripped = fm_lines[i].strip()
+                if nxt_stripped and not nxt_stripped.startswith("#"):
+                    if (
+                        not cont_lines and nxt_stripped.startswith(("[", "{"))
+                    ) or _is_yaml_non_scalar_line(nxt_stripped):
+                        raise LLMOutputError(
+                            f"SKILL.md frontmatter 字段 {key!r} 不支持列表或嵌套映射："
+                            f"{nxt_stripped!r}"
+                        )
+                    cont_lines.append(nxt_stripped)
                 i += 1
             data[key] = " ".join(cont_lines).strip()
         else:
+            if rest.startswith(("[", "{")) or rest == "-" or rest.startswith(("- ", "-\t")):
+                raise LLMOutputError(
+                    f"SKILL.md frontmatter 字段 {key!r} 必须是标量字符串，"
+                    f"不支持列表或映射：{rest!r}"
+                )
+            is_quoted = len(rest) >= 2 and (
+                (rest[0] == '"' and rest[-1] == '"') or (rest[0] == "'" and rest[-1] == "'")
+            )
             val = _unquote_yaml_scalar(rest)
             extra: list[str] = []
-            while i < len(fm_lines) and fm_lines[i][:1].isspace():
-                if fm_lines[i].strip():
-                    extra.append(fm_lines[i].strip())
+            while i < len(fm_lines) and (not fm_lines[i].strip() or fm_lines[i][0].isspace()):
+                nxt_stripped = fm_lines[i].strip()
+                if not nxt_stripped or nxt_stripped.startswith("#"):
+                    i += 1
+                    continue
+                if is_quoted or _is_yaml_non_scalar_line(nxt_stripped):
+                    raise LLMOutputError(
+                        f"SKILL.md frontmatter 字段 {key!r} 存在非标量续行或嵌套结构："
+                        f"{nxt_stripped!r}"
+                    )
+                extra.append(nxt_stripped)
                 i += 1
             data[key] = (val + (" " + " ".join(extra) if extra else "")).strip()
 
@@ -314,7 +349,7 @@ def parse_skill_blocks(raw_text: str, *, expected_slug: str) -> tuple[str, Skill
         if header_kind == "SUMMARY":
             if summary is not None:
                 raise LLMOutputError("蒸馏输出包含重复的 === SUMMARY === 块")
-            summary = " ".join(section_body.split())
+            summary = " ".join(sanitize_skill_text(section_body).split())
         else:
             assert file_arg is not None
             rel_path = _validate_allowed_skill_relpath(file_arg)
@@ -668,31 +703,118 @@ def _write_bundle_to_dir(bundle: SkillBundle, dest_dir: Path, *, expected_slug: 
             os.fsync(f.fileno())
 
 
-def apply_proposal(
+def _skill_lock(cfg: Config, profile: KeywordProfile) -> AbstractContextManager[None]:
+    lock_path = cfg.skill_history_dir / profile.slug / ".skill.lock"
+    return runner.exclusive_lock(lock_path, label=f"skill-{profile.slug}")
+
+
+def _validate_proposal_row(
+    conn: sqlite3.Connection,
+    profile: KeywordProfile,
+    version_id: int,
+) -> sqlite3.Row:
+    row = db.get_skill_version(conn, version_id)
+    if row is None or str(row["profile_key"]) != profile.slug:
+        raise CuecraftError(f"找不到分组 {profile.slug} 对应的 Skill 提案版本：#{version_id}")
+    status = str(row["status"] or "")
+    if status != "proposed":
+        raise CuecraftError(
+            f"Skill 版本 #{version_id} 当前状态为 {status!r}，"
+            "仅允许应用 status='proposed' 的待审阅提案"
+        )
+    latest_applied = db.latest_applied_skill(conn, profile.slug)
+    expected_parent = int(latest_applied["version_id"]) if latest_applied is not None else None
+    actual_parent = (
+        int(row["parent_version_id"]) if row["parent_version_id"] is not None else None
+    )
+    if actual_parent != expected_parent:
+        raise CuecraftError(
+            f"提案 #{version_id} 基于过期基线（parent={actual_parent}），"
+            f"与当前已生效版本（{expected_parent}）不一致，请重新运行蒸馏生成新提案"
+        )
+    return row
+
+
+def load_saved_proposal(
     conn: sqlite3.Connection,
     cfg: Config,
     profile: KeywordProfile,
     version_id: int,
-    proposal: SkillPatchProposal,
+) -> tuple[sqlite3.Row, SkillBundle]:
+    """读取并严格核验已保存提案（状态、基线、路径、frontmatter 与 SHA256）。"""
+    _ = cfg
+    row = _validate_proposal_row(conn, profile, version_id)
+    proposal_raw = str(row["proposal_path"] or "").strip()
+    if not proposal_raw:
+        raise CuecraftError(f"提案 #{version_id} 缺少关联的提案文件路径")
+    proposal_path = Path(proposal_raw)
+    if not proposal_path.is_file():
+        raise CuecraftError(f"提案 #{version_id} 的提案文件不存在：{proposal_path}")
+
+    try:
+        raw_text = proposal_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise CuecraftError(f"读取提案 #{version_id} 文件失败（{proposal_path}）：{e}") from e
+
+    parsed_summary, bundle = parse_skill_blocks(raw_text, expected_slug=profile.slug)
+    recorded_sha = str(row["content_sha256"] or "").strip()
+    actual_sha = bundle_sha256(bundle)
+    if not recorded_sha or actual_sha != recorded_sha:
+        raise CuecraftError(
+            f"提案 #{version_id} 的文件内容指纹与数据库记录不一致（疑似提案文件被篡改），拒绝应用"
+        )
+    recorded_summary = " ".join(sanitize_skill_text(str(row["summary"] or "")).split())
+    if recorded_summary and parsed_summary != recorded_summary:
+        raise CuecraftError(
+            f"提案 #{version_id} 的摘要内容与数据库记录不一致（疑似提案文件被篡改），拒绝应用"
+        )
+    return row, bundle
+
+
+def _apply_bundle_locked(
+    conn: sqlite3.Connection,
+    cfg: Config,
+    profile: KeywordProfile,
+    row: sqlite3.Row,
+    bundle: SkillBundle,
 ) -> Path:
-    """同分区临时目录写全文件 → 旧版备份至 skill_history → 原子替换并标 applied。"""
-    row = conn.execute(
-        "SELECT version_id, profile_key, status FROM skill_versions WHERE version_id=?",
-        (version_id,),
-    ).fetchone()
-    if row is None or str(row["profile_key"]) != profile.slug:
-        raise LookupError(f"找不到分组 {profile.slug} 对应的 Skill 提案版本：#{version_id}")
+    version_id = int(row["version_id"])
+    recorded_sha = str(row["content_sha256"] or "").strip()
+    if not recorded_sha or bundle_sha256(bundle) != recorded_sha:
+        raise CuecraftError(
+            f"提案 #{version_id} 内容指纹校验不通过，拒绝应用到现役目录"
+        )
 
     target_dir = cfg.skill_dir_for(profile)
     target_dir.parent.mkdir(parents=True, exist_ok=True)
+    snapshots_root = cfg.skill_history_dir / profile.slug / "snapshots"
+    snapshots_root.mkdir(parents=True, exist_ok=True)
+    snapshot_dir = snapshots_root / f"v{version_id}"
+
     staging_dir = Path(
         tempfile.mkdtemp(prefix=f".staging_{profile.slug}_", dir=target_dir.parent)
     )
+    snapshot_staging = Path(
+        tempfile.mkdtemp(prefix=f".snap_v{version_id}_", dir=snapshots_root)
+    )
     backup_dir: Path | None = None
+    old_snapshot_backup: Path | None = None
     moved_existing = False
+    swapped_to_target = False
+    snapshot_written = False
     try:
-        _write_bundle_to_dir(proposal.bundle, staging_dir, expected_slug=profile.slug)
+        _write_bundle_to_dir(bundle, staging_dir, expected_slug=profile.slug)
         new_sha = bundle_sha256(staging_dir)
+        if new_sha != recorded_sha:
+            raise CuecraftError(
+                f"提案 #{version_id} 暂存目录指纹与记录不一致，已中止应用"
+            )
+
+        _write_bundle_to_dir(bundle, snapshot_staging, expected_slug=profile.slug)
+        if bundle_sha256(snapshot_staging) != recorded_sha:
+            raise CuecraftError(
+                f"提案 #{version_id} 快照目录指纹与记录不一致，已中止应用"
+            )
 
         if target_dir.exists():
             backups_root = cfg.skill_history_dir / profile.slug / "backups"
@@ -701,16 +823,25 @@ def apply_proposal(
             moved_existing = True
 
         os.replace(staging_dir, target_dir)
+        swapped_to_target = True
+
+        if snapshot_dir.exists():
+            old_snapshot_backup = _unique_path(
+                snapshots_root, f".replaced_v{version_id}_{_timestamp_slug()}"
+            )
+            shutil.move(str(snapshot_dir), str(old_snapshot_backup))
+        os.replace(snapshot_staging, snapshot_dir)
+        snapshot_written = True
 
         now = int(time.time())
         with db.write_tx(conn):
-            conn.execute(
+            cur = conn.execute(
                 """UPDATE skill_versions
                    SET status='applied',
                        content_sha256=?,
                        backup_dir=?,
                        applied_at=?
-                   WHERE version_id=? AND profile_key=?""",
+                   WHERE version_id=? AND profile_key=? AND status='proposed'""",
                 (
                     new_sha,
                     str(backup_dir) if backup_dir is not None else "",
@@ -719,10 +850,27 @@ def apply_proposal(
                     profile.slug,
                 ),
             )
+            if cur.rowcount != 1:
+                raise CuecraftError(f"更新提案 #{version_id} 状态失败：未命中待应用记录")
+
+        if old_snapshot_backup is not None and old_snapshot_backup.exists():
+            shutil.rmtree(old_snapshot_backup, ignore_errors=True)
         return target_dir
     except BaseException:
         if staging_dir.exists():
             shutil.rmtree(staging_dir, ignore_errors=True)
+        if snapshot_staging.exists():
+            shutil.rmtree(snapshot_staging, ignore_errors=True)
+        if snapshot_written and snapshot_dir.exists():
+            shutil.rmtree(snapshot_dir, ignore_errors=True)
+        if (
+            old_snapshot_backup is not None
+            and old_snapshot_backup.exists()
+            and not snapshot_dir.exists()
+        ):
+            shutil.move(str(old_snapshot_backup), str(snapshot_dir))
+        if swapped_to_target and target_dir.exists():
+            shutil.rmtree(target_dir, ignore_errors=True)
         if (
             moved_existing
             and backup_dir is not None
@@ -733,6 +881,59 @@ def apply_proposal(
         raise
 
 
+def apply_proposal(
+    conn: sqlite3.Connection,
+    cfg: Config,
+    profile: KeywordProfile,
+    version_id: int,
+    proposal: SkillPatchProposal,
+) -> Path:
+    """分组互斥锁下校验提案状态/基线/指纹 → 写不可变快照与现役目录 → DB 失败完整回退补偿。"""
+    with _skill_lock(cfg, profile):
+        row = _validate_proposal_row(conn, profile, version_id)
+        recorded_sha = str(row["content_sha256"] or "").strip()
+        if not recorded_sha or bundle_sha256(proposal.bundle) != recorded_sha:
+            raise CuecraftError(
+                f"提案 #{version_id} 的内存对象与已记录 SHA256 不一致，拒绝应用"
+            )
+        return _apply_bundle_locked(conn, cfg, profile, row, proposal.bundle)
+
+
+def apply_saved_proposal(
+    conn: sqlite3.Connection,
+    cfg: Config,
+    profile: KeywordProfile,
+    version_id: int,
+) -> Path:
+    """分组互斥锁下加载已审阅的磁盘提案并原子落盘生效（绝不重新调用大模型）。"""
+    with _skill_lock(cfg, profile):
+        row, bundle = load_saved_proposal(conn, cfg, profile, version_id)
+        return _apply_bundle_locked(conn, cfg, profile, row, bundle)
+
+
+def _resolve_non_rollback_origin(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    *,
+    profile_slug: str,
+) -> sqlite3.Row:
+    current = row
+    visited: set[int] = set()
+    while str(current["kind"]) == "rollback":
+        vid = int(current["version_id"])
+        if vid in visited:
+            raise CuecraftError(f"Skill 版本链存在异常循环引用：#{vid}")
+        visited.add(vid)
+        parent_raw = current["parent_version_id"]
+        if parent_raw is None:
+            raise CuecraftError(f"回滚版本 #{vid} 缺少关联的目标原版本记录")
+        parent_row = db.get_skill_version(conn, int(parent_raw))
+        if parent_row is None or str(parent_row["profile_key"]) != profile_slug:
+            raise CuecraftError(f"找不到回滚版本 #{vid} 关联的原版本：#{parent_raw}")
+        current = parent_row
+    return current
+
+
 def rollback_skill(
     conn: sqlite3.Connection,
     cfg: Config,
@@ -740,86 +941,130 @@ def rollback_skill(
     *,
     force: bool = False,
 ) -> int:
-    """校验现役目录 SHA256 未被手改（除非 force=True），从 backup_dir 原子恢复并记录 rollback。"""
-    latest = db.latest_applied_skill(conn, profile.slug)
-    if latest is None:
-        raise CuecraftError(f"分组 {profile.slug} 尚无已生效（applied）的 Skill 版本，无法回滚")
-
-    target_dir = cfg.skill_dir_for(profile)
-    recorded_sha = str(latest["content_sha256"] or "")
-
-    if not target_dir.is_dir():
-        if not force:
+    """校验现役目录与历史快照 SHA256 指纹，支持连续回滚并在 DB 失败时完整恢复磁盘。"""
+    with _skill_lock(cfg, profile):
+        latest = db.latest_applied_skill(conn, profile.slug)
+        if latest is None:
             raise CuecraftError(
-                f"现役 Skill 目录不存在（{target_dir}），与记录指纹不一致；"
-                "如需强制恢复请指定 force=True"
-            )
-    else:
-        current_sha = bundle_sha256(target_dir)
-        if current_sha != recorded_sha and not force:
-            raise CuecraftError(
-                f"现役 Skill 目录（{target_dir}）已被人工修改"
-                "（当前 SHA256 与最近一次 applied 记录不一致），"
-                "为防止覆盖人工改动已拒绝回滚；如确认放弃手改内容请传入 force=True。"
+                f"分组 {profile.slug} 尚无已生效（applied）的 Skill 版本，无法回滚"
             )
 
-    backup_raw = str(latest["backup_dir"] or "").strip()
-    if not backup_raw:
-        raise CuecraftError(
-            f"当前生效版本 #{latest['version_id']} 是首个版本，没有上一版备份可回滚"
+        target_dir = cfg.skill_dir_for(profile)
+        recorded_sha = str(latest["content_sha256"] or "")
+
+        if not target_dir.is_dir():
+            if not force:
+                raise CuecraftError(
+                    f"现役 Skill 目录不存在（{target_dir}），与记录指纹不一致；"
+                    "如需强制恢复请指定 force=True"
+                )
+        else:
+            current_sha = bundle_sha256(target_dir)
+            if current_sha != recorded_sha and not force:
+                raise CuecraftError(
+                    f"现役 Skill 目录（{target_dir}）已被人工修改"
+                    "（当前 SHA256 与最近一次 applied 记录不一致），"
+                    "为防止覆盖人工改动已拒绝回滚；如确认放弃手改内容请传入 force=True。"
+                )
+
+        effective_current = _resolve_non_rollback_origin(
+            conn, latest, profile_slug=profile.slug
         )
-    backup_path = Path(backup_raw)
-    if not backup_path.is_dir() or not (backup_path / "SKILL.md").is_file():
-        raise CuecraftError(f"找不到有效的备份目录或缺少 SKILL.md：{backup_path}")
+        prev_raw = effective_current["parent_version_id"]
+        if prev_raw is None:
+            raise CuecraftError("已是最早的初始版本，没有上一版可回滚")
 
-    target_dir.parent.mkdir(parents=True, exist_ok=True)
-    staging_dir = Path(
-        tempfile.mkdtemp(prefix=f".rollback_{profile.slug}_", dir=target_dir.parent)
-    )
-    pre_rollback_backup: Path | None = None
-    moved_current = False
-    try:
-        shutil.copytree(backup_path, staging_dir, dirs_exist_ok=True)
-        restored_sha = bundle_sha256(staging_dir)
+        raw_target_row = db.get_skill_version(conn, int(prev_raw))
+        if raw_target_row is None or str(raw_target_row["profile_key"]) != profile.slug:
+            raise CuecraftError(f"找不到上一版 Skill 记录：#{prev_raw}")
+        target_row = _resolve_non_rollback_origin(
+            conn, raw_target_row, profile_slug=profile.slug
+        )
+        target_version_id = int(target_row["version_id"])
+        expected_target_sha = str(target_row["content_sha256"] or "").strip()
+        if not expected_target_sha:
+            raise CuecraftError(f"目标版本 #{target_version_id} 缺少有效 SHA256 记录，无法安全回滚")
 
-        if target_dir.exists():
-            backups_root = cfg.skill_history_dir / profile.slug / "backups"
-            pre_rollback_backup = _unique_path(backups_root, f"rolled_back_{_timestamp_slug()}")
-            shutil.move(str(target_dir), str(pre_rollback_backup))
-            moved_current = True
+        snapshots_root = cfg.skill_history_dir / profile.slug / "snapshots"
+        snap_candidate = snapshots_root / f"v{target_version_id}"
+        restore_src: Path | None = None
+        if snap_candidate.exists():
+            restore_src = snap_candidate
+        elif str(latest["kind"]) != "rollback":
+            backup_raw = str(latest["backup_dir"] or "").strip()
+            if backup_raw:
+                restore_src = Path(backup_raw)
 
-        os.replace(staging_dir, target_dir)
-
-        with db.write_tx(conn):
-            conn.execute(
-                "UPDATE skill_versions SET status='rolled_back' WHERE version_id=?",
-                (int(latest["version_id"]),),
+        if restore_src is None:
+            raise CuecraftError(
+                f"找不到目标版本 #{target_version_id} 的不可变快照或备份目录，无法回滚"
             )
-            new_version_id = db.create_skill_version(
-                conn,
-                profile_key=profile.slug,
-                slug=profile.slug,
-                kind="rollback",
-                parent_version_id=int(latest["version_id"]),
-                status="applied",
-                content_sha256=restored_sha,
-                proposal_path="",
-                backup_dir=str(pre_rollback_backup) if pre_rollback_backup is not None else "",
-                sample_count=0,
-                obs_watermark=int(latest["obs_watermark"] or 0),
-                model="",
-                prompt_hash="",
-                summary=f"从版本 #{latest['version_id']} 回滚恢复备份",
+        if not restore_src.is_dir() or not (restore_src / "SKILL.md").is_file():
+            raise CuecraftError(f"找不到有效的快照/备份目录或缺少 SKILL.md：{restore_src}")
+
+        actual_restore_sha = bundle_sha256(restore_src)
+        if actual_restore_sha != expected_target_sha:
+            raise CuecraftError(
+                f"快照/备份目录（{restore_src}）内容指纹与版本 #{target_version_id} 记录不一致"
+                "（疑似备份被篡改），已拒绝回滚"
             )
-        return new_version_id
-    except BaseException:
-        if staging_dir.exists():
-            shutil.rmtree(staging_dir, ignore_errors=True)
-        if (
-            moved_current
-            and pre_rollback_backup is not None
-            and pre_rollback_backup.exists()
-            and not target_dir.exists()
-        ):
-            shutil.move(str(pre_rollback_backup), str(target_dir))
-        raise
+
+        target_dir.parent.mkdir(parents=True, exist_ok=True)
+        staging_dir = Path(
+            tempfile.mkdtemp(prefix=f".rollback_{profile.slug}_", dir=target_dir.parent)
+        )
+        pre_rollback_backup: Path | None = None
+        moved_current = False
+        swapped_to_target = False
+        try:
+            shutil.copytree(restore_src, staging_dir, dirs_exist_ok=True)
+            restored_sha = bundle_sha256(staging_dir)
+            if restored_sha != expected_target_sha:
+                raise CuecraftError(
+                    f"回滚暂存目录指纹与目标版本 #{target_version_id} 不一致，已中止回滚"
+                )
+
+            if target_dir.exists():
+                backups_root = cfg.skill_history_dir / profile.slug / "backups"
+                pre_rollback_backup = _unique_path(backups_root, f"rolled_back_{_timestamp_slug()}")
+                shutil.move(str(target_dir), str(pre_rollback_backup))
+                moved_current = True
+
+            os.replace(staging_dir, target_dir)
+            swapped_to_target = True
+
+            with db.write_tx(conn):
+                conn.execute(
+                    "UPDATE skill_versions SET status='rolled_back' WHERE version_id=?",
+                    (int(latest["version_id"]),),
+                )
+                new_version_id = db.create_skill_version(
+                    conn,
+                    profile_key=profile.slug,
+                    slug=profile.slug,
+                    kind="rollback",
+                    parent_version_id=target_version_id,
+                    status="applied",
+                    content_sha256=expected_target_sha,
+                    proposal_path="",
+                    backup_dir=str(pre_rollback_backup) if pre_rollback_backup is not None else "",
+                    sample_count=0,
+                    obs_watermark=int(latest["obs_watermark"] or 0),
+                    model="",
+                    prompt_hash="",
+                    summary=f"从版本 #{latest['version_id']} 回滚至版本 #{target_version_id}",
+                )
+            return new_version_id
+        except BaseException:
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            if swapped_to_target and target_dir.exists():
+                shutil.rmtree(target_dir, ignore_errors=True)
+            if (
+                moved_current
+                and pre_rollback_backup is not None
+                and pre_rollback_backup.exists()
+                and not target_dir.exists()
+            ):
+                shutil.move(str(pre_rollback_backup), str(target_dir))
+            raise

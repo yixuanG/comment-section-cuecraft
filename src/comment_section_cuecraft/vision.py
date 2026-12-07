@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import http.client
 import importlib
@@ -18,7 +19,9 @@ import importlib.util
 import ipaddress
 import os
 import shutil
+import socket
 import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -132,8 +135,264 @@ def detect_image_magic(header: bytes) -> tuple[str, str]:
     raise ValueError("不支持的图片格式（魔数校验未通过，仅允许 JPEG/PNG/WEBP/GIF）")
 
 
+def _is_public_global_ip(raw_ip: str) -> bool:
+    """校验 IP 地址（含 IPv4-mapped / 6to4 / Teredo IPv6 解包）必须为公网全局地址。"""
+    cleaned = raw_ip.strip()
+    if not cleaned or "%" in cleaned:
+        return False
+    try:
+        ip = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return False
+
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip.ipv4_mapped]
+    elif isinstance(ip, ipaddress.IPv6Address):
+        candidates = [ip]
+        if ip.sixtofour is not None:
+            candidates.append(ip.sixtofour)
+        if ip.teredo is not None:
+            candidates.extend(ip.teredo)
+    else:
+        candidates = [ip]
+
+    for addr in candidates:
+        if (
+            not addr.is_global
+            or addr.is_private
+            or addr.is_loopback
+            or addr.is_link_local
+            or addr.is_multicast
+            or addr.is_reserved
+            or addr.is_unspecified
+        ):
+            return False
+    return True
+
+
+def _resolve_public_targets(host: str, port: int) -> list[tuple[int, tuple[Any, ...], str]]:
+    """解析域名 DNS 并强校验全部返回 IP 均为公网全局地址（任意一条非公网立即拒绝）。"""
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    if not infos:
+        raise ValueError(f"图片域名 DNS 解析未返回任何地址：{host}")
+
+    targets: list[tuple[int, tuple[Any, ...], str]] = []
+    seen: set[tuple[int, str, int]] = set()
+    for family, _socktype, _proto, _canonname, sockaddr in infos:
+        if not isinstance(sockaddr, tuple) or len(sockaddr) < 2:
+            raise ValueError(f"DNS 返回了无法识别的套接字地址：{host}")
+        raw_ip = str(sockaddr[0])
+        if not _is_public_global_ip(raw_ip):
+            raise ValueError(f"拒绝连接非公网 DNS 解析地址：{host} -> {raw_ip}")
+        dedup_key = (int(family), raw_ip, int(sockaddr[1]))
+        if dedup_key not in seen:
+            seen.add(dedup_key)
+            targets.append((int(family), sockaddr, raw_ip))
+    return targets
+
+
+def _remaining_timeout(deadline: float) -> float:
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise TimeoutError("图片下载超过总耗时预算")
+    return rem
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """直连已通过公网校验的字面量 IP，并将原域名作为 server_hostname 完成 TLS SNI 与证书校验。
+
+    显式绕过环境变量代理（HTTP_PROXY / HTTPS_PROXY / ALL_PROXY）与系统代理。
+    """
+
+    def __init__(
+        self,
+        connect_ip: str,
+        port: int,
+        *,
+        family: int,
+        sockaddr: tuple[Any, ...],
+        server_hostname: str,
+        timeout: float,
+        ssl_context: ssl.SSLContext | None = None,
+    ) -> None:
+        ctx = ssl_context or ssl.create_default_context()
+        super().__init__(connect_ip, port=port, timeout=timeout, context=ctx)
+        self._connect_ip = connect_ip
+        self._family = family
+        self._sockaddr = sockaddr
+        self._server_hostname = server_hostname
+        self._ssl_context = ctx
+
+    def set_tunnel(self, *args: Any, **kwargs: Any) -> None:  # pragma: no cover
+        raise ValueError("安全图片下载器禁止启用 HTTP 代理隧道")
+
+    def connect(self) -> None:
+        raw_sock = socket.socket(self._family, socket.SOCK_STREAM)
+        try:
+            if isinstance(self.timeout, (int, float)):
+                raw_sock.settimeout(float(self.timeout))
+            raw_sock.connect(self._sockaddr)
+            self.sock = self._ssl_context.wrap_socket(
+                raw_sock,
+                server_hostname=self._server_hostname,
+            )
+        except BaseException:
+            raw_sock.close()
+            raise
+
+
+class _PinnedHTTPResponseStream:
+    """绑定全局 deadline 的流式图片响应包装器，确保分块读取全过程共享同一总超时预算。"""
+
+    def __init__(
+        self,
+        conn: _PinnedHTTPSConnection,
+        resp: http.client.HTTPResponse,
+        final_url: str,
+        deadline: float,
+    ) -> None:
+        self._conn = conn
+        self._resp = resp
+        self._final_url = final_url
+        self._deadline = deadline
+        self._closed = False
+
+    def geturl(self) -> str:
+        return self._final_url
+
+    def read(self, amt: int = CHUNK_SIZE) -> bytes:
+        rem = _remaining_timeout(self._deadline)
+        if self._conn.sock is not None:
+            self._conn.sock.settimeout(rem)
+        return self._resp.read(amt)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        with contextlib.suppress(OSError):
+            self._conn.close()
+        with contextlib.suppress(OSError):
+            self._resp.close()
+
+    def __enter__(self) -> _PinnedHTTPResponseStream:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+
+def _open_pinned_https_stream(
+    url: str,
+    *,
+    allowed_hosts: tuple[str, ...],
+    referer: str,
+    deadline: float,
+    ssl_context: ssl.SSLContext | None = None,
+    connection_cls: type[_PinnedHTTPSConnection] = _PinnedHTTPSConnection,
+) -> _PinnedHTTPResponseStream:
+    """无代理逐跳校验 HTTPS + 白名单 + 公网 DNS，最多 3 跳重定向（跳转响应读取 0 字节）。"""
+    current_url = url.strip()
+    for hop in range(MAX_REDIRECT_HOPS + 1):
+        validate_image_url(current_url, allowed_hosts)
+        _remaining_timeout(deadline)
+
+        parsed = urllib.parse.urlsplit(current_url)
+        orig_host = (parsed.hostname or "").strip().lower().rstrip(".")
+        try:
+            port = parsed.port or 443
+        except ValueError as e:
+            raise ValueError(f"图片 URL 端口不合法：{current_url}") from e
+
+        targets = _resolve_public_targets(orig_host, port)
+        path_and_query = parsed.path or "/"
+        if parsed.query:
+            path_and_query = f"{path_and_query}?{parsed.query}"
+        host_header = orig_host if port == 443 else f"{orig_host}:{port}"
+
+        req_headers = {
+            "Host": host_header,
+            "User-Agent": _USER_AGENT,
+            "Accept": "image/webp,image/apng,image/*,*/*;q=0.8",
+            "Accept-Encoding": "identity",
+            "Connection": "close",
+        }
+        if referer:
+            req_headers["Referer"] = referer
+
+        conn: _PinnedHTTPSConnection | None = None
+        last_err: OSError | None = None
+        for family, sockaddr, ip_str in targets:
+            rem = _remaining_timeout(deadline)
+            candidate = connection_cls(
+                ip_str,
+                port,
+                family=family,
+                sockaddr=sockaddr,
+                server_hostname=orig_host,
+                timeout=rem,
+                ssl_context=ssl_context,
+            )
+            try:
+                candidate.connect()
+                conn = candidate
+                break
+            except TimeoutError:
+                candidate.close()
+                raise
+            except OSError as e:
+                candidate.close()
+                last_err = e
+
+        if conn is None:
+            assert last_err is not None
+            raise last_err
+
+        resp: http.client.HTTPResponse | None = None
+        keep_open = False
+        try:
+            if conn.sock is not None:
+                conn.sock.settimeout(_remaining_timeout(deadline))
+            conn.request("GET", path_and_query, headers=req_headers)
+            if conn.sock is not None:
+                conn.sock.settimeout(_remaining_timeout(deadline))
+            resp = conn.getresponse()
+            status = int(resp.status)
+
+            if status in (301, 302, 303, 307, 308):
+                # 严禁读取重定向响应体（0 字节），直接关闭当前连接并校验下一跳
+                location = resp.getheader("Location")
+                if hop >= MAX_REDIRECT_HOPS:
+                    raise ValueError(f"图片重定向次数超过上限（>{MAX_REDIRECT_HOPS} 跳）")
+                if not location or not location.strip():
+                    raise ValueError(f"图片重定向响应（HTTP {status}）缺少 Location 头")
+                current_url = urllib.parse.urljoin(current_url, location.strip())
+                continue
+
+            if 200 <= status < 300:
+                keep_open = True
+                return _PinnedHTTPResponseStream(conn, resp, current_url, deadline)
+
+            raise urllib.error.HTTPError(
+                current_url,
+                status,
+                resp.reason,
+                resp.headers,
+                None,
+            )
+        finally:
+            if not keep_open:
+                with contextlib.suppress(OSError):
+                    conn.close()
+                if resp is not None:
+                    with contextlib.suppress(OSError):
+                        resp.close()
+
+    raise ValueError(f"图片重定向次数超过上限（>{MAX_REDIRECT_HOPS} 跳）")
+
+
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """限制最多 3 跳重定向，且每一跳都强制重验 HTTPS 与域名白名单。"""
+    """供测试注入 opener 使用的重定向处理器（最多 3 跳，逐跳重验 HTTPS 与域名白名单）。"""
 
     def __init__(
         self,
@@ -182,24 +441,31 @@ def _open_image_stream(
     referer: str,
     timeout: float,
     opener: Any,
+    deadline: float | None = None,
 ) -> Any:
+    effective_deadline = time.monotonic() + timeout if deadline is None else deadline
+    if opener is None:
+        return _open_pinned_https_stream(
+            req.full_url,
+            allowed_hosts=allowed_hosts,
+            referer=referer,
+            deadline=effective_deadline,
+        )
+    rem = _remaining_timeout(effective_deadline)
     redirect_handler = _SafeRedirectHandler(
         allowed_hosts, max_hops=MAX_REDIRECT_HOPS, referer=referer
     )
-    if opener is None:
-        director = urllib.request.build_opener(redirect_handler)
-        return director.open(req, timeout=timeout)
     if isinstance(opener, urllib.request.BaseHandler):
         director = urllib.request.OpenerDirector()
         director.add_handler(opener)
         director.add_handler(redirect_handler)
         director.add_handler(urllib.request.HTTPErrorProcessor())
         director.add_handler(urllib.request.HTTPDefaultErrorHandler())
-        return director.open(req, timeout=timeout)
+        return director.open(req, timeout=rem)
     if hasattr(opener, "open") and callable(opener.open):
-        return opener.open(req, timeout=timeout)
+        return opener.open(req, timeout=rem)
     if callable(opener):
-        return opener(req, timeout=timeout)
+        return opener(req, timeout=rem)
     raise TypeError(f"不支持的 opener 类型：{type(opener)!r}")
 
 
@@ -219,8 +485,11 @@ def download_image(
         raise ValueError(f"图片序号 idx 不能为负数：{idx}")
     if max_bytes <= 0:
         raise ValueError(f"max_bytes 必须为正整数：{max_bytes}")
+    if timeout <= 0:
+        raise ValueError(f"timeout 必须大于 0：{timeout}")
     validate_image_url(url, allowed_hosts)
 
+    deadline = time.monotonic() + timeout
     headers = {
         "User-Agent": _USER_AGENT,
         "Accept": "image/webp,image/apng,image/*,*/*;q=0.8",
@@ -235,6 +504,7 @@ def download_image(
         referer=referer,
         timeout=timeout,
         opener=opener,
+        deadline=deadline,
     )
     tmp_path: Path | None = None
     try:
@@ -250,6 +520,7 @@ def download_image(
             head_len = 0
             eof = False
             while head_len < 16:
+                _remaining_timeout(deadline)
                 chunk = resp.read(CHUNK_SIZE)
                 if not chunk:
                     eof = True
@@ -273,6 +544,7 @@ def download_image(
                 f.write(initial_data)
                 hasher.update(initial_data)
                 while not eof:
+                    _remaining_timeout(deadline)
                     chunk = resp.read(CHUNK_SIZE)
                     if not chunk:
                         break

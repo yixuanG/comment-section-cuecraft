@@ -470,7 +470,7 @@ def test_e2e_full_closed_loop_observe_distill_rollback_assist_sl_draft(
         "冲刺期建议小题控制在每道20分钟内先圈高频词合并，给大作文留足55分钟列提纲和成文。"
     )
 
-    llm_queue = [v1_llm_out, v1_llm_out, v2_llm_out, draft_llm_out, draft_llm_out, draft_llm_out]
+    llm_queue = [v1_llm_out, v2_llm_out, draft_llm_out, draft_llm_out, draft_llm_out]
     captured_messages: list[list[dict[str, Any]]] = []
 
     def _fake_complete(
@@ -486,21 +486,26 @@ def test_e2e_full_closed_loop_observe_distill_rollback_assist_sl_draft(
 
     monkeypatch.setattr(LLMClient, "complete", _fake_complete)
 
-    # 1. 不带 --apply：只生成提案，绝不污染 skills_dir
+    # 1. distill 只生成提案 #1，绝不污染 skills_dir，且打印 apply-skill 指引
     assert cli.main(["--config", str(cfg_path), "distill", "--profile", "kaobian"]) == 0
     distill_preview_out = capsys.readouterr().out
     assert "cold_start" in distill_preview_out
+    assert "cuecraft apply-skill --profile kaobian --version 1" in distill_preview_out
     assert not (cfg.skills_dir / "kaobian" / "SKILL.md").exists()
     proposals = list((cfg.skill_history_dir / "kaobian" / "proposals").glob("*.md"))
     assert len(proposals) == 1
+    assert len(captured_messages) == 1
 
-    # 2. 带 --apply：原子落盘第一版 SKILL.md + references/faq.md
+    # 2. apply-skill --version 1：不重新调模型，原子落盘第一版 SKILL.md + references/faq.md
     assert (
-        cli.main(["--config", str(cfg_path), "distill", "--profile", "kaobian", "--apply"]) == 0
+        cli.main(
+            ["--config", str(cfg_path), "apply-skill", "--profile", "kaobian", "--version", "1"]
+        )
+        == 0
     )
     apply_v1_out = capsys.readouterr().out
-    assert "cold_start" in apply_v1_out
     assert "已应用落盘" in apply_v1_out
+    assert len(captured_messages) == 1
     skill_md_file = cfg.skills_dir / "kaobian" / "SKILL.md"
     faq_file = cfg.skills_dir / "kaobian" / "references" / "faq.md"
     assert skill_md_file.is_file() and "考编答疑规范（v1）" in skill_md_file.read_text("utf-8")
@@ -510,12 +515,19 @@ def test_e2e_full_closed_loop_observe_distill_rollback_assist_sl_draft(
     assert cli.main(["--config", str(cfg_path), "rollback-skill", "--profile", "kaobian"]) == 1
     capsys.readouterr()
 
-    # 3. 已有现役 Skill 时自动进入 diff 模式并覆盖为 v2
+    # 3. 已有现役 Skill 时自动进入 diff 模式生成提案 #2，再通过 apply-skill 应用为 v2
+    assert cli.main(["--config", str(cfg_path), "distill", "--profile", "kaobian"]) == 0
+    distill_v2_out = capsys.readouterr().out
+    assert "模式：diff" in distill_v2_out
+    assert len(captured_messages) == 2
     assert (
-        cli.main(["--config", str(cfg_path), "distill", "--profile", "kaobian", "--apply"]) == 0
+        cli.main(
+            ["--config", str(cfg_path), "apply-skill", "--profile", "kaobian", "--version", "2"]
+        )
+        == 0
     )
-    apply_v2_out = capsys.readouterr().out
-    assert "模式：diff" in apply_v2_out
+    capsys.readouterr()
+    assert len(captured_messages) == 2
     v2_bytes = skill_md_file.read_bytes()
     assert "考编答疑规范（v2）" in v2_bytes.decode("utf-8")
 
@@ -977,10 +989,15 @@ def test_e2e_verify_visibility_and_risk_control_cooldown(
 
     class _VisibleCheckerSource:
         def check_comment_visibility(
-            self, ref: CueRef, target_text: str
+            self,
+            ref: CueRef,
+            target_text: str,
+            *,
+            expected_comment_id: str = "",
         ) -> tuple[str, str, float]:
             assert ref.note_id == note1
             assert ref.xsec_token == "T5"
+            assert expected_comment_id == ""
             assert "进面线" in target_text
             return "visible", "cm_visible_01", 0.98
 
@@ -1023,8 +1040,13 @@ def test_e2e_verify_visibility_and_risk_control_cooldown(
     # 抽检途中遭遇 RiskControl：立即写持久冷却并返回退出码 3
     class _RiskCheckerSource:
         def check_comment_visibility(
-            self, ref: CueRef, target_text: str
+            self,
+            ref: CueRef,
+            target_text: str,
+            *,
+            expected_comment_id: str = "",
         ) -> tuple[str, str, float]:
+            _ = (ref, target_text, expected_comment_id)
             raise RiskControl("小红书风控：要求滑块验证")
 
     @contextlib.contextmanager
@@ -1089,3 +1111,351 @@ def test_package_ui_resources_and_login_cooldown_handling(
     assert "未自动清除" in capsys.readouterr().out
     with contextlib.closing(db.connect(cfg.db_path)) as conn:
         assert db.active_cooldown(conn, "xiaohongshu") is not None
+
+
+def test_e2e_ab_proposal_isolation_tamper_multi_rollback_and_draft_sha_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg_path = _write_test_config(tmp_path, kaobian_mode="observe")
+    cfg = config.load(cfg_path)
+    assert cli.main(["--config", str(cfg_path), "init"]) == 0
+    note_id = "690000000000000000000081"
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(cfg_path),
+                "import-cue",
+                "--profile",
+                "kaobian",
+                "--title",
+                "选岗专业目录核对求助",
+                "--body",
+                "计算机类包含软件工程吗？",
+                "--url",
+                f"https://www.xiaohongshu.com/explore/{note_id}",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    with _running_workbench(cfg) as (_srv, base_url, token):
+        code, res = _workbench_post(
+            base_url,
+            token,
+            "/api/observe",
+            {
+                "profile_key": "kaobian",
+                "platform": "xiaohongshu",
+                "note_id": note_id,
+                "action": "reply",
+                "client_action_id": "ab-obs-1",
+                "human_reply": "先对照本省当年公务员专业参考目录确认一级学科代码。",
+            },
+        )
+        assert code == 200 and res["status"] == "handed_off"
+
+    def _skill_out(label: str) -> str:
+        return (
+            f"=== SUMMARY ===\n蒸馏提案 {label}\n"
+            "=== FILE: SKILL.md ===\n"
+            f"---\nname: kaobian\ndescription: 考编答疑 {label}\n---\n"
+            f"# 规范版本 {label}\n- 核心规则 {label}\n"
+        )
+
+    # 队列中第 1 次返回 A，若发生第二次未预期模型调用则返回 B
+    llm_outputs = [_skill_out("A"), _skill_out("B"), _skill_out("C"), "草稿输出内容"]
+    llm_calls = 0
+
+    def _fake_complete(
+        self: LLMClient,
+        messages: list[dict[str, Any]],
+        *,
+        vision: bool = False,
+        temperature: float = 0.2,
+        max_tokens: int | None = None,
+    ) -> Completion:
+        nonlocal llm_calls
+        _ = (self, messages, vision, temperature, max_tokens)
+        llm_calls += 1
+        return Completion(content=llm_outputs.pop(0), model="mock-ab")
+
+    monkeypatch.setattr(LLMClient, "complete", _fake_complete)
+
+    # 旧版无参数 `--apply` 已被移除，绝不允许触发第二次模型生成
+    with pytest.raises(SystemExit):
+        cli.main(["--config", str(cfg_path), "distill", "--profile", "kaobian", "--apply"])
+    capsys.readouterr()
+    assert llm_calls == 0
+
+    # 1. 首次 distill：模型返回 A（生成提案 #1）
+    assert cli.main(["--config", str(cfg_path), "distill", "--profile", "kaobian"]) == 0
+    capsys.readouterr()
+    assert llm_calls == 1
+    prop1_files = list((cfg.skill_history_dir / "kaobian" / "proposals").glob("*.md"))
+    assert len(prop1_files) == 1
+    prop1_file = prop1_files[0]
+    orig_prop1_bytes = prop1_file.read_bytes()
+
+    # 篡改提案 #1 文件后运行 apply-skill -> 必须拒绝且不落盘
+    prop1_file.write_text(
+        prop1_file.read_text(encoding="utf-8").replace("核心规则 A", "被篡改规则 X"),
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            ["--config", str(cfg_path), "apply-skill", "--profile", "kaobian", "--version", "1"]
+        )
+        == 1
+    )
+    assert "篡改" in capsys.readouterr().err or llm_calls == 1
+    assert not (cfg.skills_dir / "kaobian" / "SKILL.md").exists()
+
+    # 还原提案 #1 文件后运行 apply-skill -> 绝不调模型（llm_calls 仍为 1），生效的必须是 A 而非 B
+    prop1_file.write_bytes(orig_prop1_bytes)
+    assert (
+        cli.main(
+            ["--config", str(cfg_path), "apply-skill", "--profile", "kaobian", "--version", "1"]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert llm_calls == 1
+    active_md = cfg.skills_dir / "kaobian" / "SKILL.md"
+    assert "规范版本 A" in active_md.read_text(encoding="utf-8")
+    assert "规范版本 B" not in active_md.read_text(encoding="utf-8")
+
+    # 2. 继续生成并应用 B(#2)（测 --apply-version 转发）与 C(#3)，验证连续回滚 C -> B -> A
+    assert cli.main(["--config", str(cfg_path), "distill", "--profile", "kaobian"]) == 0
+    capsys.readouterr()
+    assert llm_calls == 2
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(cfg_path),
+                "distill",
+                "--profile",
+                "kaobian",
+                "--apply-version",
+                "2",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert llm_calls == 2
+    assert "规范版本 B" in active_md.read_text(encoding="utf-8")
+
+    assert cli.main(["--config", str(cfg_path), "distill", "--profile", "kaobian"]) == 0
+    capsys.readouterr()
+    assert llm_calls == 3
+    assert (
+        cli.main(
+            ["--config", str(cfg_path), "apply-skill", "--profile", "kaobian", "--version", "3"]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert "规范版本 C" in active_md.read_text(encoding="utf-8")
+
+    # 首次回滚 -> B；二次回滚 -> A；三次回滚 -> 报错返回 1
+    assert cli.main(["--config", str(cfg_path), "rollback-skill", "--profile", "kaobian"]) == 0
+    capsys.readouterr()
+    assert "规范版本 B" in active_md.read_text(encoding="utf-8")
+
+    assert cli.main(["--config", str(cfg_path), "rollback-skill", "--profile", "kaobian"]) == 0
+    capsys.readouterr()
+    assert "规范版本 A" in active_md.read_text(encoding="utf-8")
+
+    assert cli.main(["--config", str(cfg_path), "rollback-skill", "--profile", "kaobian"]) == 1
+    assert "初始版本" in capsys.readouterr().err
+
+    # 3. 切到 assist 模式，篡改磁盘现役 SKILL.md 后运行 cuecraft draft -> 必须拒绝起草且不调模型
+    cfg_path = _write_test_config(tmp_path, kaobian_mode="assist")
+    note_draft = "690000000000000000000082"
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(cfg_path),
+                "import-cue",
+                "--profile",
+                "kaobian",
+                "--title",
+                "草稿指纹拦截测试",
+                "--body",
+                "测试篡改 SKILL.md 后拒绝起草",
+                "--url",
+                f"https://www.xiaohongshu.com/explore/{note_draft}",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    orig_active_bytes = active_md.read_bytes()
+    active_md.write_text(
+        active_md.read_text(encoding="utf-8") + "\n- 未审阅私自篡改条款\n",
+        encoding="utf-8",
+    )
+    calls_before_draft = llm_calls
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(cfg_path),
+                "draft",
+                "--profile",
+                "kaobian",
+                "--note-id",
+                note_draft,
+            ]
+        )
+        == 1
+    )
+    assert "不一致" in capsys.readouterr().err
+    assert llm_calls == calls_before_draft
+
+    assert cli.main(["--config", str(cfg_path), "draft", "--profile", "kaobian"]) == 1
+    assert "不一致" in capsys.readouterr().err
+    assert llm_calls == calls_before_draft
+
+    # 恢复干净现役 SKILL.md 后正常起草成功
+    active_md.write_bytes(orig_active_bytes)
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(cfg_path),
+                "draft",
+                "--profile",
+                "kaobian",
+                "--note-id",
+                note_draft,
+            ]
+        )
+        == 0
+    )
+    assert llm_calls == calls_before_draft + 1
+
+
+def test_e2e_verify_visibility_unknown_recheck_expected_comment_id_and_access_ttl(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg_path = _write_test_config(tmp_path)
+    cfg = config.load(cfg_path)
+    assert cli.main(["--config", str(cfg_path), "init"]) == 0
+    capsys.readouterr()
+
+    note_expired = "690000000000000000000091"
+    note_fresh = "690000000000000000000092"
+    now = int(time.time())
+    expired_ts = now - int((cfg.limits.token_ttl_hours + 3.0) * 3600)
+
+    with contextlib.closing(db.connect(cfg.db_path)) as conn:
+        for nid in (note_expired, note_fresh):
+            db.upsert_cue(
+                conn,
+                Cue(
+                    platform="xiaohongshu",
+                    note_id=nid,
+                    origin="www.xiaohongshu.com",
+                    url=f"https://www.xiaohongshu.com/explore/{nid}",
+                    title=f"抽检TTL与unknown重检 {nid[-2:]}",
+                ),
+            )
+            db.enqueue(conn, "kaobian", "xiaohongshu", nid)
+
+        # note_expired 写入已超过 token_ttl_hours 的过期凭证；note_fresh 写入新鲜凭证
+        db.save_access(
+            conn, "xiaohongshu", note_expired, NoteAccess("EXPIRED_TOK", "pc_search", expired_ts)
+        )
+        db.save_access(
+            conn, "xiaohongshu", note_fresh, NoteAccess("FRESH_TOK", "pc_feed", now)
+        )
+
+        obs_exp = db.record_observation(
+            conn,
+            Observation(
+                profile_key="kaobian",
+                platform="xiaohongshu",
+                note_id=note_expired,
+                action="reply",
+                phase="observe",
+                client_action_id="ttl-obs-expired",
+                human_reply="过期凭证且处于unknown状态的待重检回复。",
+            ),
+        )
+        obs_fresh = db.record_observation(
+            conn,
+            Observation(
+                profile_key="kaobian",
+                platform="xiaohongshu",
+                note_id=note_fresh,
+                action="reply",
+                phase="observe",
+                client_action_id="ttl-obs-fresh",
+                human_reply="有效凭证且带posted_comment_id的已发出回复。",
+            ),
+        )
+        d_exp = int(
+            conn.execute(
+                "SELECT delivery_id FROM deliveries WHERE obs_id=?", (obs_exp,)
+            ).fetchone()["delivery_id"]
+        )
+        d_fresh = int(
+            conn.execute(
+                "SELECT delivery_id FROM deliveries WHERE obs_id=?", (obs_fresh,)
+            ).fetchone()["delivery_id"]
+        )
+
+        # 将 d_exp 置为 status='unknown'（模拟前次抽检网络抖动），同时回填 posted_comment_id
+        db.mark_posted(conn, d_exp, posted_comment_id="cm_unknown_prev_01")
+        db.add_visibility_check(conn, d_exp, checker="small_account", result="unknown")
+        # 将 d_fresh 标记为 posted 并记录已知 posted_comment_id
+        db.mark_posted(conn, d_fresh, posted_comment_id="cm_posted_known_02")
+
+    seen_calls: dict[str, tuple[str, str, str]] = {}
+
+    class _InspectingCheckerSource:
+        def check_comment_visibility(
+            self,
+            ref: CueRef,
+            target_text: str,
+            *,
+            expected_comment_id: str = "",
+        ) -> tuple[str, str, float]:
+            _ = target_text
+            seen_calls[ref.note_id] = (ref.xsec_token, ref.xsec_source, expected_comment_id)
+            return "visible", expected_comment_id or "cm_matched", 1.0
+
+    @contextlib.contextmanager
+    def _open_inspecting(_cfg: config.Config) -> Iterator[_InspectingCheckerSource]:
+        yield _InspectingCheckerSource()
+
+    monkeypatch.setattr(collect, "open_xiaohongshu_source", _open_inspecting)
+    # 不传 --delivery-id，验证默认批量抽检自动纳入 status='unknown' 与 'posted'
+    assert cli.main(["--config", str(cfg_path), "verify-visibility"]) == 0
+    out = capsys.readouterr().out
+    assert "共 2 条" in out and "公开可见 2" in out
+
+    # 1. 过期 note_access 必须被忽略（xsec_token/xsec_source 为空），且 expected_comment_id 原样透传
+    assert seen_calls[note_expired] == ("", "", "cm_unknown_prev_01")
+    # 2. 未过期 note_access 正常携带凭证，且 expected_comment_id 原样透传
+    assert seen_calls[note_fresh] == ("FRESH_TOK", "pc_feed", "cm_posted_known_02")
+
+    with contextlib.closing(db.connect(cfg.db_path)) as conn:
+        st_exp = conn.execute(
+            "SELECT status FROM deliveries WHERE delivery_id=?", (d_exp,)
+        ).fetchone()["status"]
+        st_fresh = conn.execute(
+            "SELECT status FROM deliveries WHERE delivery_id=?", (d_fresh,)
+        ).fetchone()["status"]
+        assert st_exp == "publicly_verified"
+        assert st_fresh == "publicly_verified"

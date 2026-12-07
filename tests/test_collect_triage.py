@@ -26,6 +26,7 @@ from comment_section_cuecraft.models import (
     FetchedCue,
     KeywordProfile,
     NoteAccess,
+    Observation,
     SearchBatch,
 )
 from comment_section_cuecraft.sources.manual import import_manual_cue
@@ -120,7 +121,118 @@ def test_manual_import_xhs_url_vs_plain_text(conn: sqlite3.Connection) -> None:
 
     # 3) 空输入拒绝
     with pytest.raises(ValueError, match="至少需要"):
-        import_manual_cue(conn, prof, title="  ", body="", image_texts=())
+        import_manual_cue(conn, prof, title="  ", body="", url="  ", image_texts=())
+
+
+def test_manual_import_url_only_shell_backfilled_by_collect_and_inherits_account_handoff(
+    conn: sqlite3.Connection,
+    tmp_path: Path,
+) -> None:
+    prof_a = KeywordProfile(
+        name="考编A", slug="kaobian-a", account_label="main", keywords=("省考",)
+    )
+    prof_b = KeywordProfile(
+        name="考编B", slug="kaobian-b", account_label="main", keywords=("省考",)
+    )
+    prof_c = KeywordProfile(
+        name="副号C", slug="sub-c", account_label="second", keywords=("省考",)
+    )
+    shell_nid = "6910000000000000000000aa"
+
+    # 1) 仅提供小红书 URL 导入 -> content_fetched_at 为 None，known_ids 不会跳过它
+    plat, got_nid, is_new = import_manual_cue(
+        conn,
+        prof_a,
+        url=f"https://www.xiaohongshu.com/explore/{shell_nid}?xsec_token=TK_SH",
+    )
+    assert (plat, got_nid, is_new) == ("xiaohongshu", shell_nid, True)
+    cue_row = conn.execute(
+        "SELECT title, body, content_fetched_at FROM cues "
+        "WHERE platform='xiaohongshu' AND note_id=?",
+        (shell_nid,),
+    ).fetchone()
+    assert cue_row["title"] == "" and cue_row["body"] == ""
+    assert cue_row["content_fetched_at"] is None
+    assert db.known_ids(conn, "xiaohongshu", [shell_nid]) == set()
+
+    # 2) 后续 collect.run_fetch 搜到该帖时会自动打开详情页补齐正文与热评
+    now = int(time.time())
+    src = ScriptedSource(
+        on_search=lambda p, kw, lim: SearchBatch(
+            refs=[_ref(shell_nid, "TK_NEW")],
+            filter_verified=True,
+        ),
+        on_fetch=lambda r, n: FetchedCue(
+            cue=Cue(
+                platform="xiaohongshu",
+                note_id=r.note_id,
+                url=f"https://www.xiaohongshu.com/explore/{r.note_id}",
+                origin="www.xiaohongshu.com",
+                note_type="image",
+                title="补齐后的省考求助标题",
+                body="补齐后的详细求助正文",
+                published_at=now - 120,
+                content_fetched_at=now,
+            ),
+            comments=[
+                CueComment(
+                    platform="xiaohongshu",
+                    note_id=r.note_id,
+                    comment_id="c_backfill_1",
+                    text="补齐的热评",
+                )
+            ],
+            access=NoteAccess("TK_NEW", "pc_search", now),
+        ),
+    )
+    cfg = _make_cfg(tmp_path)
+    s = collect.run_fetch(conn, cfg, prof_a, source=src, log=lambda _: None)
+    assert s.detail_pages == 1 and src.fetched == [shell_nid]
+    filled = conn.execute(
+        "SELECT title, body, content_fetched_at FROM cues "
+        "WHERE platform='xiaohongshu' AND note_id=?",
+        (shell_nid,),
+    ).fetchone()
+    assert filled["title"] == "补齐后的省考求助标题"
+    assert filled["content_fetched_at"] == now
+    assert db.known_ids(conn, "xiaohongshu", [shell_nid]) == {shell_nid}
+
+    # 3) prof_a 交接回复后，同主号 prof_b 导入标为 handled_elsewhere，异主号 prof_c 仍为 new
+    db.record_observation(
+        conn,
+        Observation(
+            profile_key=prof_a.slug,
+            platform="xiaohongshu",
+            note_id=shell_nid,
+            action="reply",
+            phase="observe",
+            client_action_id="obs-a-1",
+            human_reply="专业回复定稿",
+            account_label=prof_a.account_label,
+        ),
+    )
+    import_manual_cue(
+        conn,
+        prof_b,
+        url=f"https://www.xiaohongshu.com/explore/{shell_nid}",
+        title="同主号晚导入",
+    )
+    import_manual_cue(
+        conn,
+        prof_c,
+        url=f"https://www.xiaohongshu.com/explore/{shell_nid}",
+        title="异主号晚导入",
+    )
+    st_b = conn.execute(
+        "SELECT status FROM profile_cues WHERE profile_key=? AND note_id=?",
+        (prof_b.slug, shell_nid),
+    ).fetchone()["status"]
+    st_c = conn.execute(
+        "SELECT status FROM profile_cues WHERE profile_key=? AND note_id=?",
+        (prof_c.slug, shell_nid),
+    ).fetchone()["status"]
+    assert st_b == "handled_elsewhere"
+    assert st_c == "new"
 
 
 # ---------- 2. 确定性规则初筛（triage.py） ----------
@@ -486,3 +598,120 @@ def test_collect_stops_after_max_consecutive_failures_and_ignores_image_hook_err
     assert s.exit_code == 1
     run_row = conn.execute("SELECT status FROM runs").fetchone()
     assert run_row["status"] == "error"
+
+
+def test_collect_rejects_false_filter_verified_batch_and_propagates_account_label_on_enqueue(
+    conn: sqlite3.Connection,
+    tmp_path: Path,
+) -> None:
+    cfg = _make_cfg(tmp_path)
+    prof_first = KeywordProfile(
+        name="主号分组1",
+        slug="main-1",
+        account_label="main",
+        keywords=("先采词",),
+    )
+    prof_second = KeywordProfile(
+        name="主号分组2",
+        slug="main-2",
+        account_label="main",
+        keywords=("未核验词", "已核验词"),
+    )
+    bad_nid = "7" * 24
+    handed_known_nid = "8" * 24
+    handed_fresh_nid = "9" * 24
+    now = int(time.time())
+
+    # 先让 main-1 采集并回复 handed_known_nid，另把 handed_fresh_nid 设为空壳已交接以覆盖新抓分支
+    db.upsert_cue(conn, _cue(handed_known_nid, published_at=now - 300, title="已知帖"))
+    db.enqueue(conn, prof_first.slug, "xiaohongshu", handed_known_nid, account_label="main")
+    db.record_observation(
+        conn,
+        Observation(
+            profile_key=prof_first.slug,
+            platform="xiaohongshu",
+            note_id=handed_known_nid,
+            action="reply",
+            phase="observe",
+            client_action_id="m1-obs-known",
+            human_reply="已在分组1回复已知帖",
+            account_label="main",
+        ),
+    )
+
+    import_manual_cue(
+        conn,
+        prof_first,
+        url=f"https://www.xiaohongshu.com/explore/{handed_fresh_nid}",
+    )
+    db.record_observation(
+        conn,
+        Observation(
+            profile_key=prof_first.slug,
+            platform="xiaohongshu",
+            note_id=handed_fresh_nid,
+            action="reply",
+            phase="observe",
+            client_action_id="m1-obs-shell",
+            human_reply="已在分组1回复空壳帖",
+            account_label="main",
+        ),
+    )
+
+    def _search(_p: KeywordProfile, kw: str, _lim: int) -> SearchBatch:
+        if kw == "未核验词":
+            # 返回 filter_verified=False：collect 必须零入队、零详情页并记 filter_unverified
+            return SearchBatch(refs=[_ref(bad_nid)], filter_verified=False)
+        return SearchBatch(
+            refs=[_ref(handed_known_nid), _ref(handed_fresh_nid)],
+            filter_verified=True,
+        )
+
+    src = ScriptedSource(
+        on_search=_search,
+        on_fetch=lambda r, n: FetchedCue(
+            cue=Cue(
+                platform="xiaohongshu",
+                note_id=r.note_id,
+                url=f"https://www.xiaohongshu.com/explore/{r.note_id}",
+                origin="www.xiaohongshu.com",
+                note_type="image",
+                title="新抓补齐标题",
+                body="新抓补齐正文",
+                published_at=now - 100,
+                content_fetched_at=now,
+            )
+        ),
+    )
+    summary = collect.run_fetch(conn, cfg, prof_second, source=src, log=lambda _: None)
+    assert summary.exit_code == 0
+    assert summary.runs == 2
+    assert bad_nid not in src.fetched
+    assert conn.execute(
+        "SELECT COUNT(*) FROM profile_cues WHERE note_id=?", (bad_nid,)
+    ).fetchone()[0] == 0
+
+    unverified_run = conn.execute(
+        "SELECT status, filter_verified, found_count, new_count, detail_pages "
+        "FROM runs WHERE keyword='未核验词'"
+    ).fetchone()
+    assert (
+        unverified_run["status"],
+        unverified_run["filter_verified"],
+        unverified_run["found_count"],
+        unverified_run["new_count"],
+        unverified_run["detail_pages"],
+    ) == ("filter_unverified", 0, 0, 0, 0)
+
+    # 验证晚入队 main-2 的两条（已知分支 + 新抓详情页分支）均继承同主号 handled_elsewhere
+    statuses = {
+        r["note_id"]: r["status"]
+        for r in conn.execute(
+            "SELECT note_id, status FROM profile_cues WHERE profile_key=?",
+            (prof_second.slug,),
+        ).fetchall()
+    }
+    assert statuses == {
+        handed_known_nid: "handled_elsewhere",
+        handed_fresh_nid: "handled_elsewhere",
+    }

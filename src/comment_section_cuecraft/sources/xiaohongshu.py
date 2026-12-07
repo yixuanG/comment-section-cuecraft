@@ -313,6 +313,7 @@ class XiaohongshuSource:
         self.origin = ""
         self.logged_in = False
         self._tokens: dict[str, tuple[str, str]] = {}
+        self._last_comments_complete: dict[str, bool] = {}
 
     def _state(self, expr: str) -> Any:
         return self.page.eval_json(_STATE.format(expr=expr))
@@ -387,7 +388,13 @@ class XiaohongshuSource:
         profile: KeywordProfile,
         keyword: str,
     ) -> tuple[list[dict[str, Any]], dict[str, str], bool]:
-        """丢弃首屏综合结果，点击目标筛选并严格核验 /search/notes 的 postData。"""
+        """先检查首屏响应是否命中风控/登录失效，再清空旧结果、点击目标筛选并严格核验 postData。"""
+        check_api(
+            self.page.responses("/search/notes", settle=0.0, wait=0.0),
+            self.logged_in,
+            skip_replaced=True,
+        )
+        self._check_page()
         self.page.clear_responses("/search/notes")
         self.throttle.wait()
 
@@ -436,7 +443,11 @@ class XiaohongshuSource:
             for r in checked:
                 if r.get("pre_cutoff") or r.get("superseded"):
                     continue
-                ok, app = verify_search_post_data(str(r.get("post_data") or ""), profile)
+                ok, app = verify_search_post_data(
+                    str(r.get("post_data") or ""),
+                    profile,
+                    expected_keyword=keyword,
+                )
                 if not ok:
                     continue
                 verified_resps.append(r)
@@ -459,6 +470,7 @@ class XiaohongshuSource:
     def _search_default_first_screen(
         self,
         profile: KeywordProfile,
+        keyword: str,
     ) -> tuple[list[dict[str, Any]], dict[str, str], bool, bool]:
         """默认综合搜索（comprehensive + all + anytime）：读取首屏结果。"""
         cards: list[dict[str, Any]] = list(self._state("un(s.search && s.search.feeds)") or [])
@@ -477,9 +489,13 @@ class XiaohongshuSource:
                 for r in usable:
                     post_data = str(r.get("post_data") or "")
                     if post_data.strip():
-                        ok, app = verify_search_post_data(post_data, profile)
+                        ok, app = verify_search_post_data(
+                            post_data,
+                            profile,
+                            expected_keyword=keyword,
+                        )
                         if not ok:
-                            raise FilterNotApplied("首屏搜索请求的筛选参数与默认配置不一致")
+                            raise FilterNotApplied("首屏搜索请求的筛选参数或关键词与默认配置不一致")
                         applied.update(app)
                     data = (r.get("json") or {}).get("data") or {}
                     cards.extend(data.get("items") or [])
@@ -494,6 +510,7 @@ class XiaohongshuSource:
     def _scroll_search(
         self,
         profile: KeywordProfile,
+        keyword: str,
         cards: list[dict[str, Any]],
         limit: int,
         *,
@@ -518,9 +535,21 @@ class XiaohongshuSource:
                 if needs_filter:
                     if r.get("superseded"):
                         continue
-                    ok, _ = verify_search_post_data(str(r.get("post_data") or ""), profile)
+                    ok, _ = verify_search_post_data(
+                        str(r.get("post_data") or ""),
+                        profile,
+                        expected_keyword=keyword,
+                    )
                     if not ok:
                         raise FilterNotApplied("搜索翻页请求的 postData 未通过筛选核验")
+                elif str(r.get("post_data") or "").strip():
+                    ok, _ = verify_search_post_data(
+                        str(r.get("post_data") or ""),
+                        profile,
+                        expected_keyword=keyword,
+                    )
+                    if not ok:
+                        raise FilterNotApplied("搜索翻页请求的 postData 未通过筛选或关键词核验")
                 usable.append(r)
                 data = (r.get("json") or {}).get("data") or {}
                 cards.extend(data.get("items") or [])
@@ -551,7 +580,7 @@ class XiaohongshuSource:
         if needs_filter:
             cards, applied, more = self._apply_and_verify_filters(profile, keyword)
         else:
-            cards, applied, more, told = self._search_default_first_screen(profile)
+            cards, applied, more, told = self._search_default_first_screen(profile, keyword)
             if not cards and more and not told:
                 self._check_page()
                 self._check_blocked_text()
@@ -563,6 +592,7 @@ class XiaohongshuSource:
         if more and len(card_refs(cards, note_type=profile.note_type)) < limit:
             exhausted = self._scroll_search(
                 profile,
+                keyword,
                 cards,
                 limit,
                 needs_filter=needs_filter,
@@ -588,11 +618,12 @@ class XiaohongshuSource:
         note_id: str,
         items: list[dict[str, Any]],
         top_n: int,
-    ) -> None:
+    ) -> bool:
+        """滚动拉取更多评论；仅当平台明确返回 has_more=False 时返回 True。"""
         idle = 0
         for _ in range(MAX_SCROLLS):
             if len(normalize_comments(note_id, items)) >= top_n:
-                return
+                return False
             self.throttle.wait()
             for selector in COMMENT_BOXES:
                 self.page.scroll(selector)
@@ -604,11 +635,14 @@ class XiaohongshuSource:
                 data = (r.get("json") or {}).get("data") or {}
                 items.extend(data.get("comments") or [])
             said = said_more(checked)
-            if said is False or len(normalize_comments(note_id, items)) >= top_n:
-                return
+            if said is False:
+                return True
+            if len(normalize_comments(note_id, items)) >= top_n:
+                return False
             idle = 0 if checked else idle + 1
             if idle >= IDLE_SCROLLS:
-                return
+                return False
+        return False
 
     def fetch(self, ref: CueRef | str, *, comments_top_n: int = 20) -> FetchedCue:
         """打开单条详情页，读取图文或视频笔记事实、配图清单、热评与临时访问凭证。"""
@@ -669,19 +703,25 @@ class XiaohongshuSource:
             if "has_more" in data:
                 has_more = bool(data["has_more"])
 
-        need_more_comments = (
-            comments_top_n > 0
-            and has_more
-            and len(normalize_comments(note_id, items)) < comments_top_n
-        )
-        if need_more_comments:
-            self._scroll_comments(note_id, items, comments_top_n)
+        all_comments = normalize_comments(note_id, items, fetched_at=now)
+        if comments_top_n <= 0:
+            comments_complete = (not has_more) and len(all_comments) == 0
+            comments = []
+        elif has_more:
+            if len(all_comments) < comments_top_n:
+                exhausted = self._scroll_comments(note_id, items, comments_top_n)
+                all_comments = normalize_comments(note_id, items, fetched_at=now)
+                comments_complete = exhausted and len(all_comments) <= comments_top_n
+            else:
+                comments_complete = False
+            comments = all_comments[:comments_top_n]
+        else:
+            comments_complete = len(all_comments) <= comments_top_n
+            comments = all_comments[:comments_top_n]
 
-        comments = (
-            normalize_comments(note_id, items, fetched_at=now)[:comments_top_n]
-            if comments_top_n > 0
-            else []
-        )
+        self._last_comments_complete[cue.note_id] = comments_complete
+        if note_id:
+            self._last_comments_complete[note_id] = comments_complete
 
         resolved_token = token or str(get(note_dict, "xsecToken", "xsec_token") or "")
         resolved_source = source or ("pc_feed" if resolved_token else "")
@@ -702,12 +742,17 @@ class XiaohongshuSource:
         ref: CueRef,
         target_text: str,
         *,
+        expected_comment_id: str = "",
         max_comments: int = 80,
     ) -> tuple[str, str, float]:
         """纯只读抽检：用小号视角打开原帖，核对目标评论是否公开可见。"""
+        want_cid = expected_comment_id.strip()
         norm_target = _compact_for_match(target_text)
-        if not norm_target:
+        if not want_cid and not norm_target:
             return "unknown", "", 0.0
+
+        prior_nid = note_id_from(ref.note_id) or ref.note_id
+        self._last_comments_complete.pop(prior_nid, None)
 
         try:
             fetched = self.fetch(ref, comments_top_n=max(1, max_comments))
@@ -716,33 +761,43 @@ class XiaohongshuSource:
         except (CollectError, BrowserError):
             return "unknown", "", 0.0
 
+        if want_cid:
+            for c in fetched.comments:
+                if c.comment_id == want_cid:
+                    return "visible", c.comment_id, 1.0
+
         best_sim = 0.0
         best_id = ""
         is_substring_hit = False
 
-        for c in fetched.comments:
-            norm_c = _compact_for_match(c.text)
-            if not norm_c:
-                continue
-            if norm_target == norm_c:
-                return "visible", c.comment_id, 1.0
-            ratio = difflib.SequenceMatcher(None, norm_target, norm_c).ratio()
-            sub_hit = norm_target in norm_c or (
-                len(norm_c) >= max(8, int(len(norm_target) * 0.7)) and norm_c in norm_target
-            )
-            sim = max(ratio, 0.9) if sub_hit else ratio
-            if sim > best_sim:
-                best_sim = sim
-                best_id = c.comment_id
-                is_substring_hit = is_substring_hit or sub_hit
-            elif sub_hit:
-                is_substring_hit = True
-                if not best_id:
+        if norm_target:
+            for c in fetched.comments:
+                norm_c = _compact_for_match(c.text)
+                if not norm_c:
+                    continue
+                if norm_target == norm_c:
+                    return "visible", c.comment_id, 1.0
+                ratio = difflib.SequenceMatcher(None, norm_target, norm_c).ratio()
+                sub_hit = norm_target in norm_c or (
+                    len(norm_c) >= max(8, int(len(norm_target) * 0.7)) and norm_c in norm_target
+                )
+                sim = max(ratio, 0.9) if sub_hit else ratio
+                if sim > best_sim:
+                    best_sim = sim
                     best_id = c.comment_id
+                    is_substring_hit = is_substring_hit or sub_hit
+                elif sub_hit:
+                    is_substring_hit = True
+                    if not best_id:
+                        best_id = c.comment_id
 
         rounded = round(best_sim, 4)
         if is_substring_hit or best_sim >= 0.82:
             return "visible", best_id, rounded
+
+        complete = self._last_comments_complete.get(fetched.cue.note_id, False)
+        if not complete:
+            return "unknown", "", rounded
         return "not_found", "", rounded
 
 

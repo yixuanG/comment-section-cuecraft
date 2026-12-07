@@ -7,7 +7,7 @@ import json
 import sqlite3
 from dataclasses import asdict
 
-from . import db
+from . import db, distill
 from .config import Config
 from .distill import load_skill_bundle, sanitize_post_for_prompt
 from .errors import CuecraftError, LLMOutputError
@@ -166,10 +166,20 @@ def generate_draft_for_cue(
         )
 
     skill_dir = cfg.skill_dir_for(profile)
-    skill_bundle = load_skill_bundle(skill_dir)
-    if skill_bundle is None:
+    if not skill_dir.is_dir() or not (skill_dir / "SKILL.md").is_file():
         raise CuecraftError(
             f"找不到分组 {profile.slug} 的现役 Skill 文件：{skill_dir / 'SKILL.md'}"
+        )
+    expected_sha = str(applied["content_sha256"] or "")
+    if not expected_sha or distill.bundle_sha256(skill_dir) != expected_sha:
+        raise CuecraftError(
+            f"分组 {profile.slug} 的现役 Skill 目录（{skill_dir}）SHA256 指纹与已生效版本 "
+            f"#{applied['version_id']} 记录不一致，拒绝使用未经审阅核验的文件起草"
+        )
+    skill_bundle = load_skill_bundle(skill_dir)
+    if skill_bundle is None or distill.bundle_sha256(skill_bundle) != expected_sha:
+        raise CuecraftError(
+            f"分组 {profile.slug} 的现役 Skill 内容校验未通过（{skill_dir}），拒绝起草"
         )
 
     detail = db.get_cue_detail(conn, profile.slug, platform, note_id)

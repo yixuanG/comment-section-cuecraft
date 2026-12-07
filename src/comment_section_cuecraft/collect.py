@@ -218,6 +218,22 @@ def run_fetch(
             log(f"正在搜索关键词：{kw}（上限 {per_kw_limit} 条）")
             batch = source.search(profile, kw, per_kw_limit)
             filter_verified = bool(batch.filter_verified)
+            if not filter_verified:
+                unverified_msg = f"搜索返回的筛选核验未通过（filter_verified=False，关键词：{kw}）"
+                summary.errors.append(f"{kw}: {unverified_msg}")
+                db.finish_run(
+                    conn,
+                    run_id,
+                    "filter_unverified",
+                    unverified_msg,
+                    filter_verified=False,
+                    found_count=0,
+                    new_count=0,
+                    detail_pages=0,
+                    stale_count=0,
+                )
+                log(f"关键词「{kw}」筛选未核验生效，零入队并继续下一个词：{unverified_msg}")
+                continue
             refs = list(batch.refs[:per_kw_limit])
             run_found = len(refs)
             summary.found += run_found
@@ -260,6 +276,7 @@ def run_fetch(
                             status=known_triage.status,
                             triage_score=known_triage.score,
                             triage_reason=known_triage.reason,
+                            account_label=profile.account_label,
                         )
                     else:
                         enqueued = db.enqueue(
@@ -269,6 +286,7 @@ def run_fetch(
                             ref.note_id,
                             source_keyword=kw,
                             run_id=run_id,
+                            account_label=profile.account_label,
                         )
                     if enqueued:
                         summary.enqueued += 1
@@ -339,6 +357,7 @@ def run_fetch(
                         status=res.status,
                         triage_score=res.score,
                         triage_reason=res.reason,
+                        account_label=profile.account_label,
                     )
 
                 known.add(fetched.cue.note_id)
